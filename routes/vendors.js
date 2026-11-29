@@ -89,7 +89,7 @@ router.post("/", authenticate, async (req, res) => {
 			return res.status(400).json({ success: false, error: "category must be CREDIT or DEBIT" });
 		}
 
-		const exists = await prisma.vendor.findFirst({ where: { vendorName } });
+		const exists = await prisma.vendor.findFirst({ where: { vendorName: { equals: String(vendorName).trim(), mode: "insensitive" } } });
 		if (exists) {
 			return res.status(400).json({ success: false, error: "Vendor already exists" });
 		}
@@ -147,7 +147,7 @@ router.post("/", authenticate, async (req, res) => {
 			}
 
 			return created;
-		});
+		}, { timeout: 30000, maxWait: 10000 }); // (a slow database link must not expire the transaction)
 
 		res.status(201).json({ success: true, data: vendor });
 	} catch (err) {
@@ -168,6 +168,13 @@ router.put("/:id", authenticate, async (req, res) => {
 				include: { account: true },
 			});
 			if (!vendor) throw new Error("NOT_FOUND");
+
+			if (vendorName) {
+				const clash = await tx.vendor.findFirst({
+					where: { id: { not: vendor.id }, vendorName: { equals: String(vendorName).trim(), mode: "insensitive" } },
+				});
+				if (clash) throw new Error("DUPLICATE_NAME");
+			}
 
 			// 2. Update Vendor fields
 			await tx.vendor.update({
@@ -194,7 +201,7 @@ router.put("/:id", authenticate, async (req, res) => {
 
 			// 4. Opening Balance / Category Change Logic
 			const categoryChanged = category && category !== vendor.category;
-			const openingChanged = openingBalance !== undefined && Number(openingBalance) !== vendor.openingBalance;
+			const openingChanged = openingBalance !== undefined && Number(openingBalance) !== (vendor.openingBalance || 0);
 
 			// Did the vendor's date actually change? Compared once here so
 			// both branches below (amount-changing and date-only) can use it.
@@ -299,12 +306,15 @@ router.put("/:id", authenticate, async (req, res) => {
 				where: { id: vendor.id },
 				include: { account: true },
 			});
-		});
+		}, { timeout: 30000, maxWait: 10000 }); // (a slow database link must not expire the transaction)
 
 		res.json({ success: true, data: updated });
 	} catch (err) {
 		if (err.message === "NOT_FOUND") {
 			return res.status(404).json({ success: false, error: "Vendor not found" });
+		}
+		if (err.message === "DUPLICATE_NAME") {
+			return res.status(400).json({ success: false, error: "Another vendor already has this name" });
 		}
 		if (err.message === "OPENING_LOCKED") {
 			return res.status(409).json({ success: false, error: "Cannot change opening balance or category after transactions exist" });
@@ -335,9 +345,14 @@ router.delete("/:id", authenticate, async (req, res) => {
 
         // 2. Determine if there is "real" transaction data
         // We look for any entry that isn't the opening balance
-        const hasActiveTransactions = vendor.account?.entries?.some(
-            (entry) => entry.entryType !== "OPENING_BALANCE"
-        );
+        const [saleCount, paymentCount] = await Promise.all([
+            prisma.sale.count({ where: { vendorId: vendor.id } }),
+            prisma.vendorCustomerPayment.count({ where: { vendorId: vendor.id } }),
+        ]);
+        const hasActiveTransactions =
+            saleCount > 0 ||
+            paymentCount > 0 ||
+            vendor.account?.entries?.some((entry) => entry.entryType !== "OPENING_BALANCE");
 
         if (hasActiveTransactions) {
             // CONDITION A: Transactions exist -> Just Deactivate (Soft Delete)

@@ -25,6 +25,18 @@ async function authenticate(req, res, next) {
   }
 }
 
+// The special records the Hotel and Insurance modules use as their "airline" (matched on icao_code). They are
+// managed automatically, so they can't be edited, deactivated or deleted from the Airlines page / API.
+const SYSTEM_ICAO = ["domesticHotel", "internationalHotel", "domesticInsurance", "internationalInsurance"];
+const systemIds = async (ids) =>
+  (
+    await prisma.airlineCode.findMany({
+      where: { icao_code: { in: SYSTEM_ICAO }, ...(ids ? { id: { in: ids } } : {}) },
+      select: { id: true },
+    })
+  ).map((a) => a.id);
+const isSystemRecord = async (id) => (await systemIds([id])).length > 0;
+
 // ✅ Bulk Create Airlines (Skips duplicates based on iataName)
 router.post("/bulk", authenticate, async (req, res) => {
   try {
@@ -84,9 +96,10 @@ router.post("/bulk", authenticate, async (req, res) => {
 router.patch("/status/set-selected", authenticate, async (req, res) => {
   try {
     const { ids, targetStatus } = req.body; // ids: [], targetStatus: true/false
+    const locked = await systemIds(ids);
 
     const result = await prisma.airlineCode.updateMany({
-      where: { id: { in: ids } },
+      where: { id: { in: (ids || []).filter((i) => !locked.includes(i)) } },
       data: { status: targetStatus },
     });
 
@@ -131,7 +144,7 @@ router.get("/:id", authenticate, async (req, res) => {
 // ✅ Create new airline
 router.post("/", authenticate, async (req, res) => {
   try {
-    const { airlineName, iataName, airlineCode, status } = req.body;
+    const { airlineName, iataName, airlineCode, icao_code, country_territory, status } = req.body;
 
     if (!airlineName || !airlineCode)
       return res
@@ -147,7 +160,7 @@ router.post("/", authenticate, async (req, res) => {
         .json({ success: false, error: "Airline Code already exists" });
 
     const airline = await prisma.airlineCode.create({
-      data: { airlineName, iataName, airlineCode, status },
+      data: { airlineName, iataName, airlineCode, icao_code, country_territory, status },
     });
     res.status(201).json({ success: true, data: airline });
   } catch (err) {
@@ -160,11 +173,14 @@ router.post("/", authenticate, async (req, res) => {
 router.put("/:id", authenticate, async (req, res) => {
   try {
     const { id } = req.params;
-    const { airlineName, iataName, airlineCode, status } = req.body;
+    const { airlineName, iataName, airlineCode, icao_code, country_territory, status } = req.body;
+
+    if (await isSystemRecord(id))
+      return res.status(403).json({ success: false, error: "This is a system type used by Hotel and Insurance bookings and can't be changed" });
 
     const airline = await prisma.airlineCode.update({
       where: { id },
-      data: { airlineName, iataName, airlineCode, status },
+      data: { airlineName, iataName, airlineCode, icao_code, country_territory, status },
     });
 
     res.json({ success: true, data: airline });
@@ -174,10 +190,36 @@ router.put("/:id", authenticate, async (req, res) => {
   }
 });
 
+// ✅ Delete the airlines in an array of IDs (declared before "/:id" so "deleteMany" isn't read as an id).
+// An empty list deletes nothing, and the Hotel / Insurance system types are never deleted.
+router.delete("/deleteMany", authenticate, async (req, res) => {
+  try {
+    const { ids } = req.body; // { "ids": ["id1", "id2"] }
+    if (!Array.isArray(ids) || ids.length === 0)
+      return res.status(400).json({ success: false, error: "ids must be a non-empty array" });
+
+    const locked = await systemIds(ids);
+    const result = await prisma.airlineCode.deleteMany({
+      where: { id: { in: ids.filter((i) => !locked.includes(i)) } },
+    });
+
+    res.json({
+      success: true,
+      message: `${result.count} selected airlines deleted.${locked.length ? ` ${locked.length} system type(s) were kept.` : ""}`,
+      count: result.count,
+    });
+  } catch (err) {
+    console.error("Error deleting airlines:", err);
+    res.status(500).json({ success: false, error: "Failed to delete airlines" });
+  }
+});
+
 // ✅ Delete airline
 router.delete("/:id", authenticate, async (req, res) => {
   try {
     const { id } = req.params;
+    if (await isSystemRecord(id))
+      return res.status(403).json({ success: false, error: "This is a system type used by Hotel and Insurance bookings and can't be deleted" });
     await prisma.airlineCode.delete({ where: { id } });
     res.json({ success: true, message: "Airline deleted successfully" });
   } catch (err) {
@@ -186,41 +228,5 @@ router.delete("/:id", authenticate, async (req, res) => {
   }
 });
 
-// ✅ Delete specific airlines by array of IDs OR delete all if array is empty
-router.delete("/deleteMany", authenticate, async (req, res) => {
-  try {
-    const { ids } = req.body; // Expecting { "ids": ["id1", "id2"] } or { "ids": [] }
-
-    let filter = {};
-
-    // If ids is provided and has items, target those specific IDs
-    if (Array.isArray(ids) && ids.length > 0) {
-      filter = {
-        id: {
-          in: ids,
-        },
-      };
-    } 
-    // If ids is an empty array, 'filter' remains {} which deletes everything
-
-    const result = await prisma.airlineCode.deleteMany({
-      where: filter,
-    });
-
-    res.json({
-      success: true,
-      message: ids?.length > 0 
-        ? `${result.count} selected airlines deleted.` 
-        : "All airlines have been deleted.",
-      count: result.count,
-    });
-  } catch (err) {
-    console.error("Error during deletion:", err);
-    res.status(500).json({ 
-      success: false, 
-      error: "Failed to delete airlines" 
-    });
-  }
-});
 
 export default router;
