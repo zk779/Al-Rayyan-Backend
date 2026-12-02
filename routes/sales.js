@@ -106,6 +106,14 @@ async function resolveInvoiceBranch(req, requested, fallback = null) {
 	return branch.id;
 }
 
+// The card fee fields of a POS payment (order amount, commission, 15% VAT on it): a non-negative number, or null.
+// Payment amounts are kept exactly (0.4095 stays 0.4095); only binary floating-point noise is cleaned off.
+const posAmt = (v) => {
+	if (v === undefined || v === null || v === "") return null;
+	const n = Number(v);
+	return isNaN(n) || n < 0 ? null : Math.round(n * 1e8) / 1e8;
+};
+
 // The agent of an invoice is the user who created it (SalesInvoice.userId). Normally that is the signed-in user;
 // only an admin can put another (active) user on it — when creating, editing, or from the Sales Report.
 async function resolveInvoiceAgent(req, requested, fallback = null) {
@@ -292,7 +300,7 @@ router.get("/", authenticate, async (req, res) => {
 							remarks: true,
 							paymentDate: true,
 							posCardType: true,
-							posCommissionRate: true,
+							posCommissionRate: true, posOrderAmount: true, posFee: true, posFeeVat: true,
 							bank: { select: { bankName: true } },
 							pos: {
 								select: {
@@ -416,6 +424,9 @@ router.get("/", authenticate, async (req, res) => {
 				posId: s.posId || null,
 				posCardType: s.posCardType || null,
 				posCommissionRate: s.posCommissionRate ?? null,
+				posOrderAmount: s.posOrderAmount ?? null,
+				posFee: s.posFee ?? null,
+				posFeeVat: s.posFeeVat ?? null,
 				posTerminalId: s.pos?.terminalId || null,
 				posProviderName: s.pos?.providerName || null,
 				posBankName: s.pos?.bank?.bankName || null,
@@ -431,6 +442,9 @@ router.get("/", authenticate, async (req, res) => {
 					posId: p.pos?.id || null,
 					posCardType: p.posCardType || null,
 					posCommissionRate: p.posCommissionRate ?? null,
+					posOrderAmount: p.posOrderAmount ?? null,
+					posFee: p.posFee ?? null,
+					posFeeVat: p.posFeeVat ?? null,
 					posTerminalId: p.pos?.terminalId || null,
 					posProviderName: p.pos?.providerName || null,
 					posBankName: p.pos?.bank?.bankName || null,
@@ -705,7 +719,7 @@ router.get("/customerSales", authenticate, async (req, res) => {
 						remarks: true,
 						posId: true,
 						posCardType: true,
-						posCommissionRate: true
+						posCommissionRate: true, posOrderAmount: true, posFee: true, posFeeVat: true
 					},
 					orderBy: { paymentDate: "asc" }
 				},
@@ -858,7 +872,11 @@ router.get("/vat-report", authenticate, async (req, res) => {
 					invoice: { select: { invoiceNo: true, saleDate: true } },
 					// Tabby/Tamara fee: needs the customer type (plain CREDIT sale) or the credit leg (PARTIAL)
 					customer: { select: { customerType: true } },
-					payments: { select: { method: true, amount: true, customer: { select: { customerType: true } } } },
+					// POS machine fee + the VAT charged on it (stored with the payment once the VAT is deducted)
+					posOrderAmount: true,
+					posFee: true,
+					posFeeVat: true,
+					payments: { select: { method: true, amount: true, posOrderAmount: true, posFee: true, posFeeVat: true, customer: { select: { customerType: true } } } },
 				},
 			}),
 			// Prisma can't _sum a field reached through a relation (refund ->
@@ -944,6 +962,30 @@ router.get("/vat-report", authenticate, async (req, res) => {
 		}
 		for (const k of ["orderAmount", "fee", "vat", "totalDeduction"]) tabby[k] = round2(tabby[k]);
 
+		// Commission + the 15% VAT on it taken by the POS machines on the sales in this period (input VAT we can
+		// claim back): a whole POS sale, or the POS leg(s) of a split sale. Only payments that have the VAT stored
+		// count; `pending` = POS payments still commission-only (they need "Sync fee + VAT" in Edit Payment).
+		const pos = { count: 0, orderAmount: 0, fee: 0, vat: 0, totalDeduction: 0, pending: 0 };
+		for (const s of sales) {
+			const parts = [];
+			if (s.paymentType === "POS") parts.push(s);
+			if (s.paymentType === "PARTIAL") for (const p of s.payments || []) if (p.method === "POS") parts.push(p);
+			let counted = false;
+			for (const x of parts) {
+				if (x.posFee != null && x.posFeeVat != null) {
+					pos.orderAmount += Number(x.posOrderAmount || 0);
+					pos.fee += Number(x.posFee || 0);
+					pos.vat += Number(x.posFeeVat || 0);
+					counted = true;
+				} else {
+					pos.pending += 1;
+				}
+			}
+			if (counted) pos.count += 1;
+		}
+		pos.totalDeduction = pos.fee + pos.vat;
+		for (const k of ["orderAmount", "fee", "vat", "totalDeduction"]) pos[k] = round2(pos[k]);
+
 		res.json({
 			success: true,
 			data: {
@@ -1017,6 +1059,7 @@ router.get("/vat-report", authenticate, async (req, res) => {
 					);
 				})(),
 				tabby,
+				pos,
 					voids,
 					saleCount: saleAggregate._count._all,
 				refundCount: refunds.length,
@@ -1126,7 +1169,7 @@ router.get("/:invoiceId", authenticate, async (req, res) => {
 								id: true,
 								method: true,
 								posCardType: true,
-								posCommissionRate: true,
+								posCommissionRate: true, posOrderAmount: true, posFee: true, posFeeVat: true,
 								pos: {
 									select: {
 										id: true,
@@ -1235,6 +1278,9 @@ router.get("/:invoiceId", authenticate, async (req, res) => {
 					bankName: sale.pos?.bank?.bankName || null,
 					cardType: sale.posCardType || null,
 					commissionRate: sale.posCommissionRate ?? null,
+					orderAmount: sale.posOrderAmount ?? null,
+					fee: sale.posFee ?? null,
+					feeVat: sale.posFeeVat ?? null,
 				};
 			} else if (pt === "CREDIT") {
 				paymentSummary = {
@@ -1263,6 +1309,9 @@ router.get("/:invoiceId", authenticate, async (req, res) => {
 						posId: lm === "POS" ? (leg.pos?.id || null) : null,
 						posCardType: lm === "POS" ? (leg.posCardType || null) : null,
 						posCommissionRate: lm === "POS" ? (leg.posCommissionRate ?? null) : null,
+						posOrderAmount: lm === "POS" ? posAmt(leg.posOrderAmount) : null,
+						posFee: lm === "POS" ? posAmt(leg.posFee) : null,
+						posFeeVat: lm === "POS" ? posAmt(leg.posFeeVat) : null,
 						terminalId: lm === "POS" ? (leg.pos?.terminalId || null) : null,
 						providerName: lm === "POS" ? (leg.pos?.providerName || null) : null,
 						posBankName: lm === "POS" ? (leg.pos?.bank?.bankName || null) : null,
@@ -1693,6 +1742,9 @@ router.post("/", authenticate, async (req, res) => {
 							posId: legMethod === "POS" ? (leg.posId || null) : null,
 							posCardType: legMethod === "POS" ? (leg.posCardType || null) : null,
 							posCommissionRate: legMethod === "POS" ? (leg.posCommissionRate ?? null) : null,
+							posOrderAmount: legMethod === "POS" ? posAmt(leg.posOrderAmount) : null,
+							posFee: legMethod === "POS" ? posAmt(leg.posFee) : null,
+							posFeeVat: legMethod === "POS" ? posAmt(leg.posFeeVat) : null,
 							accountId: legMethod === "CASH" ? (await getCashAccount()).id : null,
 							customerId: legMethod === "CREDIT" ? (leg.customerId || null) : null,
 							remarks: leg.remarks || null,
@@ -1786,6 +1838,9 @@ router.post("/", authenticate, async (req, res) => {
 						posId: pt === "POS" ? (s.posId || null) : null,
 						posCardType: pt === "POS" ? (s.posCardType || null) : null,
 						posCommissionRate: pt === "POS" ? (s.posCommissionRate ?? null) : null,
+						posOrderAmount: pt === "POS" ? posAmt(s.posOrderAmount) : null,
+						posFee: pt === "POS" ? posAmt(s.posFee) : null,
+						posFeeVat: pt === "POS" ? posAmt(s.posFeeVat) : null,
 						accountId: pt === "CASH" ? (await getCashAccount()).id : null,
 						documentNo: s.documentNo || null,
 						pnr: s.pnr || null,
@@ -1873,6 +1928,9 @@ router.post("/", authenticate, async (req, res) => {
 										posId: legMethod === "POS" ? (leg.posId || null) : null,
 										posCardType: legMethod === "POS" ? (leg.posCardType || null) : null,
 										posCommissionRate: legMethod === "POS" ? (leg.posCommissionRate ?? null) : null,
+										posOrderAmount: legMethod === "POS" ? posAmt(leg.posOrderAmount) : null,
+										posFee: legMethod === "POS" ? posAmt(leg.posFee) : null,
+										posFeeVat: legMethod === "POS" ? posAmt(leg.posFeeVat) : null,
 										accountId: legMethod === "CASH" ? (await getCashAccount()).id : null,
 										customerId: null,
 										remarks: leg.remarks || null,
@@ -2268,6 +2326,9 @@ router.put("/:invoiceId", authenticate, async (req, res) => {
 							posId: lm === "POS" ? (leg.posId || null) : null,
 							posCardType: lm === "POS" ? (leg.posCardType || null) : null,
 							posCommissionRate: lm === "POS" ? (leg.posCommissionRate ?? null) : null,
+							posOrderAmount: lm === "POS" ? posAmt(leg.posOrderAmount) : null,
+							posFee: lm === "POS" ? posAmt(leg.posFee) : null,
+							posFeeVat: lm === "POS" ? posAmt(leg.posFeeVat) : null,
 							accountId: lm === "CASH" ? (await getCashAccount()).id : null,
 							customerId: lm === "CREDIT" ? (leg.customerId || null) : null,
 							remarks: leg.remarks || null,
@@ -2633,6 +2694,9 @@ router.put("/:invoiceId", authenticate, async (req, res) => {
 										posId: lm === "POS" ? (leg.posId || null) : null,
 										posCardType: lm === "POS" ? (leg.posCardType || null) : null,
 										posCommissionRate: lm === "POS" ? (leg.posCommissionRate ?? null) : null,
+										posOrderAmount: lm === "POS" ? posAmt(leg.posOrderAmount) : null,
+										posFee: lm === "POS" ? posAmt(leg.posFee) : null,
+										posFeeVat: lm === "POS" ? posAmt(leg.posFeeVat) : null,
 										accountId: lm === "CASH" ? (await getCashAccount()).id : null,
 										customerId: null,
 										remarks: leg.remarks || null,
@@ -2691,6 +2755,9 @@ router.put("/:invoiceId", authenticate, async (req, res) => {
 						posId: newPt === "POS" ? (payload.posId || null) : null,
 						posCardType: newPt === "POS" ? (payload.posCardType || null) : null,
 						posCommissionRate: newPt === "POS" ? (payload.posCommissionRate ?? null) : null,
+						posOrderAmount: newPt === "POS" ? posAmt(payload.posOrderAmount) : null,
+						posFee: newPt === "POS" ? posAmt(payload.posFee) : null,
+						posFeeVat: newPt === "POS" ? posAmt(payload.posFeeVat) : null,
 						accountId: newPt === "CASH" ? (await getCashAccount()).id : null,
 						documentNo: payload.documentNo || null,
 						pnr: payload.pnr ?? current.pnr,

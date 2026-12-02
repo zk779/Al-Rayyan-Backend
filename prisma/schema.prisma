@@ -460,6 +460,12 @@ model Sale {
   pos               Pos?    @relation(fields: [posId], references: [id])
   posCardType       String?
   posCommissionRate Float?
+  // What the customer paid on the card, the machine's commission on it, and the 15% VAT charged on that
+  // commission. The amount that reaches the bank is order - fee - VAT. Null on payments saved before the VAT was
+  // deducted (those only had the commission taken off).
+  posOrderAmount    Float?
+  posFee            Float?
+  posFeeVat         Float?
 
   // Pricing & taxes
   netPrice    Float
@@ -533,6 +539,12 @@ model SalePayment {
   pos               Pos?    @relation(fields: [posId], references: [id])
   posCardType       String?
   posCommissionRate Float?
+  // What the customer paid on the card, the machine's commission on it, and the 15% VAT charged on that
+  // commission. The amount that reaches the bank is order - fee - VAT. Null on payments saved before the VAT was
+  // deducted (those only had the commission taken off).
+  posOrderAmount    Float?
+  posFee            Float?
+  posFeeVat         Float?
 
   // Populated only when method = CREDIT
   customerId String?   @db.ObjectId

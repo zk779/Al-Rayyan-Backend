@@ -66,15 +66,25 @@ function posOrderFromNet(net, rate) {
   return round2(n / (1 - r / 100));
 }
 
-function posLegDetail(net, rate, cardType, pos) {
-  const orderAmount = posOrderFromNet(net, rate);
-  const netAmount = round2(net);
+// `stored` = { posOrderAmount, posFee, posFeeVat } saved with the payment. Payments saved before the VAT on the
+// commission was deducted have none of them: their order amount is rebuilt from net + rate and only the commission
+// was taken off (no VAT).
+function posLegDetail(net, rate, cardType, pos, stored = {}) {
+  // stored payment amounts are exact (e.g. VAT 0.4095), so they are only cleaned of floating-point noise here
+  const exact = (n) => Math.round(Number(n) * 1e8) / 1e8;
+  const hasStored = stored.posFee != null && stored.posOrderAmount != null;
+  const orderAmount = hasStored ? exact(stored.posOrderAmount) : posOrderFromNet(net, rate);
+  const netAmount = exact(net);
+  const fee = hasStored ? exact(stored.posFee) : round2(orderAmount - netAmount);
+  const feeVat = hasStored ? exact(stored.posFeeVat || 0) : 0;
   return {
     cardType: cardType || null,
     commissionRate: rate ?? null,
     orderAmount,
     netAmount,
-    commission: round2(orderAmount - netAmount),
+    commission: fee,
+    feeVat,
+    feeVatSynced: hasStored,
     terminalId: pos?.terminalId ?? null,
     providerName: pos?.providerName ?? null,
     bankName: pos?.bank?.bankName ?? null,
@@ -86,12 +96,12 @@ function posLegDetail(net, rate, cardType, pos) {
 function buildPosLegs(s) {
   if (s.paymentType === "POS") {
     const net = s.paidAmount ?? s.sellPrice;
-    return [posLegDetail(net, s.posCommissionRate, s.posCardType, s.pos)];
+    return [posLegDetail(net, s.posCommissionRate, s.posCardType, s.pos, s)];
   }
   if (s.paymentType === "PARTIAL") {
     return (s.payments || [])
       .filter((p) => p.method === "POS")
-      .map((p) => posLegDetail(p.amount, p.posCommissionRate, p.posCardType, p.pos));
+      .map((p) => posLegDetail(p.amount, p.posCommissionRate, p.posCardType, p.pos, p));
   }
   return [];
 }
@@ -203,7 +213,7 @@ router.get("/", authenticate, async (req, res) => {
             method: true,
             amount: true,
             posCardType: true,
-            posCommissionRate: true,
+            posCommissionRate: true, posOrderAmount: true, posFee: true, posFeeVat: true,
             pos: { select: { terminalId: true, providerName: true, bank: { select: { bankName: true } } } },
           },
         },
@@ -254,6 +264,7 @@ router.get("/", authenticate, async (req, res) => {
         posOrderAmount: round2(posLegs.reduce((a, l) => a + l.orderAmount, 0)),
         posNetAmount: round2(posLegs.reduce((a, l) => a + l.netAmount, 0)),
         posCommission: round2(posLegs.reduce((a, l) => a + l.commission, 0)),
+        posFeeVat: round2(posLegs.reduce((a, l) => a + l.feeVat, 0)),
         isNegativeSaleEntry: s.profit < 0, // flag so the UI can badge refund-reversal rows if desired
       };
     });
@@ -446,17 +457,19 @@ function computeTotals(flatSales, flatRefunds, flatExpenses, voidRows = []) {
   posSales.forEach((r) =>
     r.posLegs.forEach((l) => {
       const key = l.cardType || "Unknown";
-      const row = posByCard.get(key) || { cardType: key, commissionRate: l.commissionRate, count: 0, orderAmount: 0, netAmount: 0, commission: 0 };
+      const row = posByCard.get(key) || { cardType: key, commissionRate: l.commissionRate, count: 0, orderAmount: 0, netAmount: 0, commission: 0, feeVat: 0 };
       row.count += 1;
       row.orderAmount += l.orderAmount;
       row.netAmount += l.netAmount;
       row.commission += l.commission;
+      row.feeVat += l.feeVat;
       posByCard.set(key, row);
     }),
   );
   const totalPosOrderAmount = round2(posSales.reduce((s, r) => s + r.posOrderAmount, 0));
   const totalPosNetAmount = round2(posSales.reduce((s, r) => s + r.posNetAmount, 0));
   const totalPosCommission = round2(posSales.reduce((s, r) => s + r.posCommission, 0));
+  const totalPosFeeVat = round2(posSales.reduce((s, r) => s + (r.posFeeVat || 0), 0));
 
   // Per-route-type stats (ZERO_VAT / DOMESTIC). Same rows as Total Sales — i.e.
   // after every report filter, REFUNDED-status rows excluded and the negative
@@ -514,12 +527,15 @@ function computeTotals(flatSales, flatRefunds, flatExpenses, voidRows = []) {
     posSalesCount: posSales.length,
     totalPosOrderAmount,    // what customers actually swiped on the machine
     totalPosNetAmount,      // what reached the bank after commission
-    totalPosCommission,     // order - net
+    totalPosCommission,     // the machines' commission
+    totalPosFeeVat,         // 15% VAT charged on that commission (payments saved before it was deducted have none)
+    // order - commission - VAT = net received
     posByCardType: [...posByCard.values()].map((r) => ({
       ...r,
       orderAmount: round2(r.orderAmount),
       netAmount: round2(r.netAmount),
       commission: round2(r.commission),
+      feeVat: round2(r.feeVat),
     })),
 
     salesCount: statsSales.length,
