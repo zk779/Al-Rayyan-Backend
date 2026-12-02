@@ -106,6 +106,21 @@ async function resolveInvoiceBranch(req, requested, fallback = null) {
 	return branch.id;
 }
 
+// The agent of an invoice is the user who created it (SalesInvoice.userId). Normally that is the signed-in user;
+// only an admin can put another (active) user on it — when creating, editing, or from the Sales Report.
+async function resolveInvoiceAgent(req, requested, fallback = null) {
+	const wanted = requested ? String(requested) : null;
+	if (!wanted) return fallback;
+	if (!isAdminUser(req)) {
+		if (wanted === req.user.id) return fallback;
+		throw new Error("Only an admin can assign a sale to another agent");
+	}
+	const agent = await prisma.user.findUnique({ where: { id: wanted }, select: { id: true, isActive: true } });
+	if (!agent) throw new Error("Agent not found");
+	if (!agent.isActive) throw new Error("This agent is not active");
+	return agent.id;
+}
+
 // A ticket (document number) that has a VOID is finished: it can't be sold again, refunded or voided
 // twice. Returns [{ documentNo, invoiceNo }] for every one of `documentNos` that has a void.
 async function findVoidedDocuments(documentNos, excludeSaleId = null) {
@@ -1432,6 +1447,7 @@ router.post("/", authenticate, async (req, res) => {
 
 		/* ── The invoice's branch: the creator's own unless an admin picked another ── */
 			const invoiceBranchId = await resolveInvoiceBranch(req, req.body.branchId, req.user.branchId || null);
+			const invoiceAgentId = await resolveInvoiceAgent(req, req.body.agentId, req.user.id);
 
 			/* ── A voided ticket (by document number) can't be sold again ── */
 			const voidedDocs = await findVoidedDocuments(sales.map((s) => s.documentNo));
@@ -1528,7 +1544,7 @@ router.post("/", authenticate, async (req, res) => {
 				data: {
 					invoiceNo,
 					saleDate: businessDate,
-					userId: req.user.id,
+					userId: invoiceAgentId,
 					branchId: invoiceBranchId,
 				},
 			});
@@ -1911,7 +1927,7 @@ router.post("/", authenticate, async (req, res) => {
 
 router.put("/:invoiceId", authenticate, async (req, res) => {
 	const { invoiceId } = req.params;
-	const { invoiceNo, saleDate, branchId: requestedBranchId, sales = [] } = req.body;
+	const { invoiceNo, saleDate, branchId: requestedBranchId, agentId: requestedAgentId, sales = [] } = req.body;
 
 	if (!Array.isArray(sales)) {
 		return res.status(400).json({ success: false, error: "sales must be an array" });
@@ -1967,6 +1983,8 @@ router.put("/:invoiceId", authenticate, async (req, res) => {
 		}
 		// An admin can also change the invoice's branch here (nobody else can)
 		const newBranchId = requestedBranchId ? await resolveInvoiceBranch(req, requestedBranchId, null) : null;
+		// ... and its agent (the user who created it)
+		const newAgentId = requestedAgentId ? await resolveInvoiceAgent(req, requestedAgentId, null) : null;
 
 		// ... and so is changing a sale's document number to one that is voided
 		const changedDocs = sales
@@ -2049,7 +2067,12 @@ router.put("/:invoiceId", authenticate, async (req, res) => {
 			/* ── Update invoice header ── */
 			await tx.salesInvoice.update({
 				where: { id: invoiceId },
-				data: { invoiceNo, saleDate: businessDate, ...(newBranchId ? { branchId: newBranchId } : {}) },
+				data: {
+					invoiceNo,
+					saleDate: businessDate,
+					...(newBranchId ? { branchId: newBranchId } : {}),
+					...(newAgentId ? { userId: newAgentId } : {}),
+				},
 			});
 
 			/* ── In-memory balance tracking ── */
@@ -3459,6 +3482,66 @@ router.patch("/:invoiceId/branch", authenticate, async (req, res) => {
 	} catch (err) {
 		console.error(err);
 		res.status(400).json({ success: false, error: err.message || "Failed to move the sale" });
+	}
+});
+
+// PATCH /api/sales/:invoiceId/agent — admin only: put another user (agent) on an invoice, with all its sales
+router.patch("/:invoiceId/agent", authenticate, async (req, res) => {
+	try {
+		if (!isAdminUser(req)) {
+			return res.status(403).json({ success: false, error: "Only an admin can change a sale's agent" });
+		}
+		const { agentId } = req.body || {};
+		if (!agentId) return res.status(400).json({ success: false, error: "agentId is required" });
+
+		const target = await prisma.user.findUnique({
+			where: { id: String(agentId) },
+			select: { id: true, fullName: true, email: true, isActive: true },
+		});
+		if (!target) return res.status(404).json({ success: false, error: "Agent not found" });
+		if (!target.isActive) return res.status(400).json({ success: false, error: "This agent is not active" });
+
+		const invoice = await prisma.salesInvoice.findUnique({
+			where: { id: req.params.invoiceId },
+			include: {
+				user: { select: { id: true, fullName: true, email: true } },
+				sales: { select: { id: true, updatedBy: true } },
+			},
+		});
+		if (!invoice) return res.status(404).json({ success: false, error: "Invoice not found" });
+
+		const result = { invoiceId: invoice.id, agentId: target.id, agentName: target.fullName, agentEmail: target.email };
+		if (invoice.userId === target.id) {
+			return res.json({ success: true, message: "The sale already belongs to this agent", data: result });
+		}
+
+		const note = `Agent changed to ${target.fullName}${invoice.user ? ` from ${invoice.user.fullName}` : ""}`;
+		await prisma.$transaction(async (tx) => {
+			await tx.salesInvoice.update({ where: { id: invoice.id }, data: { userId: target.id } });
+			// shows in each sale's history, like any other edit
+			for (const s of invoice.sales) {
+				await tx.sale.update({
+					where: { id: s.id },
+					data: {
+						updatedBy: [
+							...(Array.isArray(s.updatedBy) ? s.updatedBy : []),
+							{
+								userId: req.user.id,
+								userName: req.user.fullName || null,
+								userEmail: req.user.email || null,
+								updatedAt: new Date().toISOString(),
+								note,
+							},
+						],
+					},
+				});
+			}
+		}, { timeout: 30000, maxWait: 10000 });
+
+		res.json({ success: true, message: note, data: result });
+	} catch (err) {
+		console.error(err);
+		res.status(400).json({ success: false, error: err.message || "Failed to change the agent" });
 	}
 });
 
