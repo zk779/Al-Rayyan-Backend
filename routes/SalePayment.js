@@ -3,6 +3,7 @@ import { PrismaClient } from "@prisma/client";
 import jwt from "jsonwebtoken";
 import { upload } from "../middleware/cloudinary.js";
 import { generateNextPvNo } from "../utils/paymentCounter.js";
+import { balanceGuard } from "../utils/balanceGuard.js";
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -142,6 +143,10 @@ router.post("/:saleId", authenticate, upload.single("attachment"), async (req, r
 
             const cash = method === "CASH" ? await getCashAccount() : null;
 
+            // Balance check: the stored balance of every account this payment touches must move exactly as its
+            // ledger does, otherwise the whole payment is refused (rolled back).
+            const guard = await balanceGuard(tx, [hasCustomer ? sale.customer.account.id : null, cash?.id, bank?.account?.id]);
+
             // NEW — sequential PV number, scoped to the user's branch + year
             const pvNo = await generateNextPvNo(tx, req.user.branchCode, parsedDate);
 
@@ -234,6 +239,7 @@ router.post("/:saleId", authenticate, upload.single("attachment"), async (req, r
                 },
             });
 
+            await guard.verify();
             return { payment, sale: updatedSale };
         }, { timeout: 30000, maxWait: 10000 }); // added, matches the other routes' timeout fix
 
@@ -264,6 +270,10 @@ router.post("/:saleId", authenticate, upload.single("attachment"), async (req, r
             },
         });
     } catch (err) {
+        if (err?.code === "BALANCE_MISMATCH") {
+            console.error("Sale payment refused by the balance check:", err.message);
+            return res.status(409).json({ success: false, error: err.message });
+        }
         console.error("Error creating sale payment:", err);
         res.status(500).json({ success: false, error: "Failed to create sale payment" });
     }

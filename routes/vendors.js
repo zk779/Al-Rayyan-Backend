@@ -1,6 +1,7 @@
 import express from "express";
 import { PrismaClient } from "@prisma/client";
 import jwt from "jsonwebtoken";
+import { accountDrift } from "../utils/balanceGuard.js";
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -326,6 +327,58 @@ router.put("/:id", authenticate, async (req, res) => {
 		res.status(500).json({ success: false, error: "Failed to update vendor" });
 	}
 });
+/* ======================= DELETE OPENING BALANCE =======================
+   Takes a vendor's opening balance back out of everywhere it was put when the vendor was created / edited:
+     - the OPENING_BALANCE ledger entry (deleted),
+     - the vendor record's openingBalance (set to 0),
+     - the account's current balance (the opening amount is deducted from it).
+   Unlike editing the opening balance, this is allowed even when the vendor already has other transactions
+   (they are left untouched). One transaction: all of it or nothing. */
+router.delete("/:id/opening-balance", authenticate, async (req, res) => {
+	try {
+		const result = await prisma.$transaction(async (tx) => {
+			const vendor = await tx.vendor.findUnique({ where: { id: req.params.id }, include: { account: true } });
+			if (!vendor) throw new Error("NOT_FOUND");
+			if (!vendor.account) throw new Error("This vendor has no account");
+
+			const entries = await tx.ledgerEntry.findMany({
+				where: { accountId: vendor.accountId, entryType: "OPENING_BALANCE" },
+				select: { id: true, debit: true, credit: true },
+			});
+			// the amount the opening put on the balance: the vendor's openingBalance, or (if that is missing) the entry's
+			let amount = Number(vendor.openingBalance || 0);
+			if (!(amount > 0)) amount = entries.reduce((a, e) => a + Number(e.debit || 0) + Number(e.credit || 0), 0);
+			if (!(amount > 0) && entries.length === 0) throw new Error("NO_OPENING");
+
+			const before = await accountDrift(tx, vendor.accountId);
+
+			if (entries.length) await tx.ledgerEntry.deleteMany({ where: { id: { in: entries.map((e) => e.id) } } });
+			await tx.account.update({ where: { id: vendor.accountId }, data: { balance: { increment: -amount } } });
+			await tx.vendor.update({ where: { id: vendor.id }, data: { openingBalance: 0 } });
+
+			const after = await accountDrift(tx, vendor.accountId);
+			return {
+				vendorId: vendor.id,
+				vendorName: vendor.vendorName,
+				openingRemoved: amount,
+				ledgerEntriesRemoved: entries.length,
+				balanceBefore: before.stored,
+				balanceAfter: after.stored,
+				// stored balance minus what the ledger adds up to (0 = in step)
+				driftBefore: before.drift,
+				driftAfter: after.drift,
+			};
+		}, { timeout: 30000, maxWait: 10000 });
+
+		res.json({ success: true, message: "Opening balance removed", data: result });
+	} catch (err) {
+		if (err.message === "NOT_FOUND") return res.status(404).json({ success: false, error: "Vendor not found" });
+		if (err.message === "NO_OPENING") return res.status(400).json({ success: false, error: "This vendor has no opening balance to remove" });
+		console.error("Delete opening balance error:", err);
+		res.status(500).json({ success: false, error: err.message || "Failed to remove the opening balance" });
+	}
+});
+
 /* ======================= DELETE VENDOR ======================= */
 router.delete("/:id", authenticate, async (req, res) => {
     try {

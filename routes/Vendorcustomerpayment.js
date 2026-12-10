@@ -3,6 +3,7 @@ import { PrismaClient } from "@prisma/client";
 import jwt from "jsonwebtoken";
 import { upload } from "../middleware/cloudinary.js";
 import { generateNextPvNo } from "../utils/paymentCounter.js";
+import { balanceGuard } from "../utils/balanceGuard.js";
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -239,6 +240,10 @@ router.post("/", authenticate, upload.single("attachment"), async (req, res) => 
 
       const cash = method === "CASH" ? await getCashAccount() : null;
 
+      // Balance check: the stored balance of every account this payment touches must move exactly as its ledger does,
+      // otherwise the whole payment is refused (rolled back) instead of leaving them out of step.
+      const guard = await balanceGuard(tx, [partyAccount.id, bank?.account?.id, cash?.id]);
+
       // NEW — sequential PV number, scoped to the user's branch + year
       const pvNo = await generateNextPvNo(tx, req.user.branchCode, parsedDate);
 
@@ -363,6 +368,7 @@ router.post("/", authenticate, upload.single("attachment"), async (req, res) => 
         });
       }
 
+      await guard.verify();
       return payment;
     }, { timeout: 30000, maxWait: 10000 });
 
@@ -382,6 +388,11 @@ router.post("/", authenticate, upload.single("attachment"), async (req, res) => 
 
     res.status(201).json({ success: true, data: fullPayment });
   } catch (err) {
+    if (err?.code === "BALANCE_MISMATCH") {
+      // the stored balance and the ledger would have moved differently: the whole payment was rolled back
+      console.error("Payment refused by the balance check:", err.message);
+      return res.status(409).json({ success: false, error: err.message });
+    }
     console.error("Error creating vendor/customer payment:", err);
     res.status(500).json({ success: false, error: "Failed to create payment" });
   }
@@ -1041,6 +1052,16 @@ router.put("/:id", async (req, res) => {
 
       const cash = newMethod === "CASH" ? await getCashAccount() : null;
 
+      // Balance check (see the create route): refuse the edit if any touched account's balance and ledger would
+      // move differently.
+      const guard = await balanceGuard(tx, [
+        partyAccount?.id,
+        oldBankAccount?.id,
+        oldCashAccount?.id,
+        newBank?.account?.id,
+        cash?.id,
+      ]);
+
       // 1. Reverse old bank balance if old method was BANK_TRANSFER
       if (existing.method === "BANK_TRANSFER" && oldBankAccount) {
         const oldBankDelta = (oldBankEntry?.debit ?? 0) - (oldBankEntry?.credit ?? 0);
@@ -1294,6 +1315,7 @@ router.put("/:id", async (req, res) => {
         });
       }
 
+      await guard.verify();
       return updated;
     }, { timeout: 30000, maxWait: 10000 });
 
@@ -1325,6 +1347,11 @@ router.put("/:id", async (req, res) => {
       },
     });
   } catch (err) {
+    if (err?.code === "BALANCE_MISMATCH") {
+      // the stored balance and the ledger would have moved differently: the whole payment was rolled back
+      console.error("Payment edit refused by the balance check:", err.message);
+      return res.status(409).json({ success: false, error: err.message });
+    }
     console.error("Error updating payment:", err);
     res.status(500).json({ success: false, error: "Failed to update payment" });
   }
@@ -1414,6 +1441,8 @@ router.delete("/:id", async (req, res) => {
     }
 
     await prisma.$transaction(async (tx) => {
+      const guard = await balanceGuard(tx, [partyAccount?.id, bankAccount?.id, cashAccount?.id]);
+
       if (partyAccount) {
         await tx.account.update({
           where: { id: partyAccount.id },
@@ -1462,10 +1491,17 @@ router.delete("/:id", async (req, res) => {
       // Delete ledger entries then the payment
       await tx.ledgerEntry.deleteMany({ where: { vendorCustomerPaymentId: id } });
       await tx.vendorCustomerPayment.delete({ where: { id } });
+
+      await guard.verify();
     });
 
     res.status(200).json({ success: true, message: "Payment deleted successfully" });
   } catch (err) {
+    if (err?.code === "BALANCE_MISMATCH") {
+      // the stored balance and the ledger would have moved differently: the whole payment was rolled back
+      console.error("Payment delete refused by the balance check:", err.message);
+      return res.status(409).json({ success: false, error: err.message });
+    }
     console.error("Error deleting payment:", err);
     res.status(500).json({ success: false, error: "Failed to delete payment" });
   }

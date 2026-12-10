@@ -2,6 +2,7 @@ import express from "express";
 import { PrismaClient } from "@prisma/client";
 import jwt from "jsonwebtoken";
 import { localDayRangeToUtc } from "../utils/dateRange.js"; // adjust path to wherever you saved this helper
+import { findDriftingAccounts } from "../utils/balanceGuard.js";
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -353,6 +354,18 @@ async function attachRunningBalances(entries) {
     drift,
   };
 }
+
+// GET /api/ledger/reconcile — balance check: every account whose stored balance differs from its ledger
+// (customer/expense: debit - credit; bank/cash/vendor: credit - debit). An empty list means all in step.
+router.get("/reconcile", authenticate, async (req, res) => {
+  try {
+    const drifting = await findDriftingAccounts(prisma);
+    res.json({ success: true, data: drifting, meta: { checkedAt: new Date().toISOString(), inSync: drifting.length === 0 } });
+  } catch (err) {
+    console.error("Balance check failed:", err);
+    res.status(500).json({ success: false, error: "Failed to run the balance check" });
+  }
+});
 
 router.get("/", authenticate, async (req, res) => {
   try {

@@ -1,0 +1,9 @@
+{
+  "when": "2026-12-10T11:59:45.649Z",
+  "accountId": "6a64afd6d780dfb161fd6f61",
+  "name": "Tabby",
+  "type": "CUSTOMER",
+  "storedBalanceBefore": 11037.09999999999,
+  "ledgerBalance": 8357,
+  "note": "Stored balance reset to the ledger figure; restore storedBalanceBefore to undo."
+}
