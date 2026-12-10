@@ -43,6 +43,9 @@ enum RefundStatus {
   APPROVED
   REJECTED
   COMPLETED
+  // "Pay Later": the refund is processed (vendor side + the reversing sale) but the customer has not been paid
+  // yet, so there is no customer-side payout ledger entry. Becomes COMPLETED when the payout is made.
+  DUE
 }
 
 enum CustomerType {
@@ -591,6 +594,9 @@ model Refund {
   payoutAccountId String?          @db.ObjectId
   bankId          String?          @db.ObjectId
   bank            Bank?            @relation(fields: [bankId], references: [id])
+  // The transfer date of a Pay Later payout: the date of the customer payout ledger entry. Null for an instant
+  // refund, whose payout is dated with the refund itself.
+  payoutDate      DateTime?
 
   // Dates
   refundDate   DateTime

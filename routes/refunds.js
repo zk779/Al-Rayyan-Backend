@@ -212,6 +212,8 @@ router.get("/", authenticate, async (req, res) => {
                         netPrice: true,
                         sellPrice: true,
                         documentNo: true,
+                        paymentType: true,
+                        bankId: true,
                         vendor: { select: { id: true, vendorName: true } },
                         // customerType exposed so the UI can flag TABBY/TAMARA
                         // pass-through refunds (paid out in cash, not credited
@@ -300,7 +302,9 @@ router.post("/", authenticate, async (req, res) => {
         remarks,
         refundType,   // optional: "CUSTOMER_LEDGER" | "CASH" | "BANK_TRANSFER" — defaults if omitted
         bankId,       // required for refundType "BANK_TRANSFER" unless the sale itself was paid via a bank
+        payoutMode,   // "INSTANT" (default: the customer is paid now) | "PAY_LATER" (status DUE: no customer payout yet)
     } = req.body;
+    const payLater = String(payoutMode || "INSTANT").toUpperCase() === "PAY_LATER";
 
     if (!saleId) {
         return res.status(400).json({ success: false, error: "saleId is required" });
@@ -381,12 +385,16 @@ router.post("/", authenticate, async (req, res) => {
                 ? originalSale.customer
                 : (partialCreditLeg ? partialCreditLeg.customer : null);
 
-            const payoutTarget = await resolveRefundPayoutTarget(tx, {
-                originalSale,
-                refundCustomer,
-                refundType,
-                bankId,
-            });
+            // Pay Later: nothing is paid to the customer yet, so there is no payout target to resolve now
+            // (the method and the transfer date are chosen when the payout is made).
+            const payoutTarget = payLater
+                ? null
+                : await resolveRefundPayoutTarget(tx, {
+                    originalSale,
+                    refundCustomer,
+                    refundType,
+                    bankId,
+                });
 
             /* ====================================================
                4️⃣ CREATE REFUND RECORD (linked to original sale)
@@ -407,11 +415,15 @@ router.post("/", authenticate, async (req, res) => {
                     refundReason: refundReason || null,
                     remarks: remarks || null,
                     refundDate: businessDate,
-                    status: "COMPLETED",
+                    status: payLater ? "DUE" : "COMPLETED",
                     processedById: req.user.id,
-                    refundType: payoutTarget.type,
-                    payoutAccountId: payoutTarget.accountId,
-                    bankId: payoutTarget.bankId,
+                    ...(payoutTarget
+                        ? {
+                            refundType: payoutTarget.type,
+                            payoutAccountId: payoutTarget.accountId,
+                            bankId: payoutTarget.bankId,
+                        }
+                        : {}),
                 }
             });
 
@@ -449,24 +461,26 @@ router.post("/", authenticate, async (req, res) => {
                leaving that account (a "debit" entry) — either way the
                account's balance moves down by netRefundToCustomer.
             ==================================================== */
-            await tx.ledgerEntry.create({
-                data: {
-                    accountId: payoutTarget.accountId,
-                    entryType: "REFUND",
-                    debit: payoutTarget.type === "CUSTOMER_LEDGER" ? 0 : netRefundToCustomer,
-                    credit: payoutTarget.type === "CUSTOMER_LEDGER" ? netRefundToCustomer : 0,
-                    transactionDate: businessDate,
-                    saleId: originalSale.id,
-                    invoiceId: originalSale.invoiceId,
-                    refundId: refund.id,
-                    remarks: buildPayoutRemarks(payoutTarget, originalSale, refundCustomer, { fee, charges, refundReason }),
-                }
-            });
+            if (payoutTarget) {
+                await tx.ledgerEntry.create({
+                    data: {
+                        accountId: payoutTarget.accountId,
+                        entryType: "REFUND",
+                        debit: payoutTarget.type === "CUSTOMER_LEDGER" ? 0 : netRefundToCustomer,
+                        credit: payoutTarget.type === "CUSTOMER_LEDGER" ? netRefundToCustomer : 0,
+                        transactionDate: businessDate,
+                        saleId: originalSale.id,
+                        invoiceId: originalSale.invoiceId,
+                        refundId: refund.id,
+                        remarks: buildPayoutRemarks(payoutTarget, originalSale, refundCustomer, { fee, charges, refundReason }),
+                    }
+                });
 
-            await tx.account.update({
-                where: { id: payoutTarget.accountId },
-                data: { balance: { increment: -netRefundToCustomer } }
-            });
+                await tx.account.update({
+                    where: { id: payoutTarget.accountId },
+                    data: { balance: { increment: -netRefundToCustomer } }
+                });
+            }
 
             /* ====================================================
                7️⃣ CREATE NEGATIVE MIRROR SALE
@@ -554,11 +568,99 @@ async function runWithRetry(fn, retries = 3) {
 	}
 }
 
-router.put("/:refundId", authenticate, async (req, res) => {
+/* ======================= CUSTOMER PAYOUT OF A PAY LATER (DUE) REFUND =======================
+   Pays the customer side of a refund that was created as Pay Later: posts the customer-side payout ledger entry
+   (dated with the transfer date given here), moves that account's balance, and turns the refund DUE -> COMPLETED.
+   Body: { payoutDate, refundType: "CUSTOMER_LEDGER" | "CASH" | "BANK_TRANSFER", bankId } */
+router.post("/:refundId/payout", authenticate, async (req, res) => {
     const { refundId } = req.params;
-    const { refundDate, refundFee, serviceCharges, refundReason, remarks, refundType, bankId } = req.body;
+    const { payoutDate, refundType, bankId } = req.body || {};
 
     try {
+        const transferDate = payoutDate ? new Date(payoutDate) : null;
+        if (!transferDate || isNaN(transferDate.getTime())) throw new Error("A transfer date is required");
+
+        const result = await runWithRetry(() =>
+            prisma.$transaction(async (tx) => {
+                const refund = await tx.refund.findUnique({
+                    where: { id: refundId },
+                    include: {
+                        sale: {
+                            include: {
+                                customer: { include: { account: true } },
+                                invoice: true,
+                                payments: { include: { customer: { include: { account: true } } } },
+                            },
+                        },
+                    },
+                });
+                if (!refund) throw new Error("Refund not found");
+                if (refund.status !== "DUE") throw new Error("Only a DUE refund can be paid out — this one has already been paid");
+
+                const originalSale = refund.sale;
+                const pt = String(originalSale.paymentType).toUpperCase();
+                const partialCreditLeg = pt === "PARTIAL"
+                    ? (originalSale.payments || []).find((l) => String(l.method).toUpperCase() === "CREDIT")
+                    : null;
+                const refundCustomer = pt === "CREDIT" ? originalSale.customer : (partialCreditLeg ? partialCreditLeg.customer : null);
+
+                // validated first (bad method / bank / Tabby-Tamara ledger credit) so nothing is posted on a bad request
+                const target = await resolveRefundPayoutTarget(tx, { originalSale, refundCustomer, refundType, bankId });
+                const amount = Number(refund.netRefundToCustomer);
+
+                await tx.ledgerEntry.create({
+                    data: {
+                        accountId: target.accountId,
+                        entryType: "REFUND",
+                        debit: target.type === "CUSTOMER_LEDGER" ? 0 : amount,
+                        credit: target.type === "CUSTOMER_LEDGER" ? amount : 0,
+                        transactionDate: transferDate,
+                        saleId: originalSale.id,
+                        invoiceId: originalSale.invoiceId,
+                        refundId: refund.id,
+                        remarks: buildPayoutRemarks(target, originalSale, refundCustomer, {
+                            fee: Number(refund.refundFee),
+                            charges: Number(refund.cancellationCharges),
+                            refundReason: refund.refundReason,
+                        }),
+                    },
+                });
+                await tx.account.update({
+                    where: { id: target.accountId },
+                    data: { balance: { increment: -amount } },
+                });
+
+                return tx.refund.update({
+                    where: { id: refund.id },
+                    data: {
+                        status: "COMPLETED",
+                        refundType: target.type,
+                        payoutAccountId: target.accountId,
+                        bankId: target.bankId,
+                        payoutDate: transferDate,
+                        completedAt: new Date(),
+                    },
+                });
+            }, { timeout: 20000, maxWait: 10000 })
+        );
+
+        return res.json({ success: true, data: result });
+    } catch (err) {
+        console.error(err);
+        return res.status(400).json({ success: false, error: err.message });
+    }
+});
+
+router.put("/:refundId", authenticate, async (req, res) => {
+    const { refundId } = req.params;
+    const { refundDate, refundFee, serviceCharges, refundReason, remarks, refundType, bankId, payoutDate } = req.body;
+
+    try {
+        // The transfer date of the customer payout: it dates the customer payout ledger entry and nothing else
+        // (not the refund, not the vendor entry). Ignored while the refund is still DUE (nothing was paid yet).
+        const requestedPayoutDate = payoutDate ? new Date(payoutDate) : null;
+        if (requestedPayoutDate && isNaN(requestedPayoutDate.getTime())) throw new Error("Invalid transfer date");
+
         const result = await runWithRetry(() =>
             prisma.$transaction(async (tx) => {
                 const existingRefund = await tx.refund.findUnique({
@@ -655,8 +757,15 @@ router.put("/:refundId", authenticate, async (req, res) => {
                     (requestedRefundType === "BANK_TRANSFER" && requestedBankId !== existingRefund.bankId);
 
                 let newPayoutTarget = null;
+                // a Pay Later refund that is still DUE has no customer-side payout entry yet: only its amounts change
+                const isDue = existingRefund.status === "DUE";
+                // the customer payout entry is dated with its transfer date when it was paid later, else with the refund
+                const newPayoutDate = !isDue && requestedPayoutDate ? requestedPayoutDate : null;
+                const payoutEntryDate = newPayoutDate || existingRefund.payoutDate || businessDate;
 
-                if (payoutChanged) {
+                if (isDue) {
+                    // (nothing to adjust on the customer side)
+                } else if (payoutChanged) {
                     // Resolve (and validate) the NEW target first — fails fast
                     // on a bad bankId or a TABBY/TAMARA CUSTOMER_LEDGER misuse
                     // before anything is reversed, so the transaction rolls
@@ -699,7 +808,7 @@ router.put("/:refundId", authenticate, async (req, res) => {
                             entryType: "REFUND",
                             debit: newPayoutTarget.type === "CUSTOMER_LEDGER" ? 0 : newNetRefundToCustomer,
                             credit: newPayoutTarget.type === "CUSTOMER_LEDGER" ? newNetRefundToCustomer : 0,
-                            transactionDate: businessDate,
+                            transactionDate: payoutEntryDate,
                             saleId: originalSale.id,
                             invoiceId: originalSale.invoiceId,
                             refundId: existingRefund.id,
@@ -744,8 +853,8 @@ router.put("/:refundId", authenticate, async (req, res) => {
                         await tx.ledgerEntry.update({
                             where: { id: custSideLedger.id },
                             data: isPayoutEntry
-                                ? { debit: newNetRefundToCustomer, transactionDate: businessDate, remarks: buildPayoutRemarks(payoutTarget, originalSale, refundCustomer, { fee: newFee, charges: newCharges, refundReason: refundReason ?? existingRefund.refundReason }) }
-                                : { credit: newNetRefundToCustomer, transactionDate: businessDate, remarks: buildPayoutRemarks(payoutTarget, originalSale, refundCustomer, { fee: newFee, charges: newCharges, refundReason: refundReason ?? existingRefund.refundReason }) }
+                                ? { debit: newNetRefundToCustomer, transactionDate: payoutEntryDate, remarks: buildPayoutRemarks(payoutTarget, originalSale, refundCustomer, { fee: newFee, charges: newCharges, refundReason: refundReason ?? existingRefund.refundReason }) }
+                                : { credit: newNetRefundToCustomer, transactionDate: payoutEntryDate, remarks: buildPayoutRemarks(payoutTarget, originalSale, refundCustomer, { fee: newFee, charges: newCharges, refundReason: refundReason ?? existingRefund.refundReason }) }
                         });
 
                         // Same math regardless of payout type: a bigger refund
@@ -756,6 +865,21 @@ router.put("/:refundId", authenticate, async (req, res) => {
                             where: { id: payoutAccountId },
                             data:  { balance: { increment: -customerDelta } }
                         });
+                    }
+                }
+
+                // A changed transfer date moves only the customer payout ledger entry (whatever else was edited)
+                if (newPayoutDate) {
+                    const entryAccountId = newPayoutTarget?.accountId
+                        || existingRefund.payoutAccountId
+                        || (await resolveLegacyPayoutAccountId(tx, { originalSale, refundCustomer }));
+                    const payoutEntry = entryAccountId
+                        ? await tx.ledgerEntry.findFirst({
+                            where: { saleId: originalSale.id, entryType: "REFUND", accountId: entryAccountId }
+                        })
+                        : null;
+                    if (payoutEntry) {
+                        await tx.ledgerEntry.update({ where: { id: payoutEntry.id }, data: { transactionDate: newPayoutDate } });
                     }
                 }
 
@@ -785,6 +909,7 @@ router.put("/:refundId", authenticate, async (req, res) => {
                         cancellationCharges:  newCharges,
                         netCostToUs:          newCharges,
                         refundDate:           businessDate,
+                        ...(newPayoutDate ? { payoutDate: newPayoutDate } : {}),
                         refundReason:         refundReason  ?? existingRefund.refundReason,
                         remarks:              remarks        ?? existingRefund.remarks,
                         ...(newPayoutTarget
@@ -875,8 +1000,10 @@ router.delete("/:refundId", authenticate, async (req, res) => {
                     ? originalSale.customer
                     : (partialCreditLeg ? partialCreditLeg.customer : null);
 
-                const payoutAccountId = refund.payoutAccountId
-                    || (await resolveLegacyPayoutAccountId(tx, { originalSale, refundCustomer }));
+                const payoutAccountId = refund.status === "DUE"
+                    ? null // Pay Later, not paid yet: nothing was ever posted on the customer side
+                    : refund.payoutAccountId
+                        || (await resolveLegacyPayoutAccountId(tx, { originalSale, refundCustomer }));
 
                 if (payoutAccountId) {
                     const customerRefundAmt = Number(refund.netRefundToCustomer);

@@ -100,6 +100,7 @@ const PERMISSIONS = [
   { name: "REFUND_READ", description: "Can view refunds" },
   { name: "REFUND_EDIT", description: "Can edit refunds" },
   { name: "REFUND_DELETE", description: "Can delete refunds" },
+  { name: "REFUND_PAYOUT", description: "Can pay out a Pay Later (DUE) refund to the customer" },
 
   // --- Ledger ---
   { name: "LEDGER_READ", description: "Can view ledger (read-only)" },
