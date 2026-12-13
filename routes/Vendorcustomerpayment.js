@@ -408,6 +408,12 @@ router.get("/", async (req, res) => {
       saleId,
       method,
       branchId, // NEW
+      bankId,
+      createdById,
+      minAmount,
+      maxAmount,
+      hasAttachment, // "true" | "false"
+      sortBy, // "date" (default) | "amount"
       dateFrom,
       dateTo,
       order,
@@ -442,6 +448,19 @@ router.get("/", async (req, res) => {
       filters.push({ branchId });
     }
 
+    if (bankId) filters.push({ bankId });
+    if (createdById) filters.push({ createdById });
+
+    // amount range
+    const amountFilter = {};
+    if (minAmount !== undefined && minAmount !== "" && !isNaN(Number(minAmount))) amountFilter.gte = Number(minAmount);
+    if (maxAmount !== undefined && maxAmount !== "" && !isNaN(Number(maxAmount))) amountFilter.lte = Number(maxAmount);
+    if (Object.keys(amountFilter).length) filters.push({ amount: amountFilter });
+
+    // with / without an attachment
+    if (hasAttachment === "true") filters.push({ AND: [{ attachmentUrl: { not: null } }, { attachmentUrl: { not: "" } }] });
+    if (hasAttachment === "false") filters.push({ OR: [{ attachmentUrl: null }, { attachmentUrl: "" }] });
+
     if (dateFrom || dateTo) {
       const dateFilter = {};
 
@@ -453,7 +472,8 @@ router.get("/", async (req, res) => {
       if (dateTo) {
         const to = new Date(dateTo);
         if (!isNaN(to.getTime())) {
-          to.setHours(23, 59, 59, 999);
+          // a plain yyyy-mm-dd means "through the end of that day"; a full timestamp is used as sent
+          if (String(dateTo).length <= 10) to.setHours(23, 59, 59, 999);
           dateFilter.lte = to;
         }
       }
@@ -467,8 +487,10 @@ router.get("/", async (req, res) => {
     // vendor/customer name, or the linked sale's documentNo/invoiceNo (only
     // present for single-sale payments — walk-in or otherwise).
     if (search) {
+      const asNumber = Number(String(search).replace(/,/g, ""));
       filters.push({
         OR: [
+          ...(String(search).trim() !== "" && !isNaN(asNumber) ? [{ amount: asNumber }] : []),
           { remarks: { contains: search, mode: "insensitive" } },
           { pvNo: { contains: search, mode: "insensitive" } }, // NEW
           { bankSlipNo: { contains: search, mode: "insensitive" } }, // NEW
@@ -482,11 +504,13 @@ router.get("/", async (req, res) => {
 
     const where = filters.length > 0 ? { AND: filters } : {};
     const sortDirection = String(order || "").toLowerCase() === "asc" ? "asc" : "desc";
+    const sortField = String(sortBy || "").toLowerCase() === "amount" ? "amount" : "transactionDate";
 
     const take = Math.min(Math.max(Number(limit) || 20, 1), 200);
     const skip = (Math.max(Number(page) || 1, 1) - 1) * take;
 
-    const [payments, total, amountAgg] = await prisma.$transaction([
+    const partyField = String(partyType || "").toUpperCase() === "CUSTOMER" ? "customerId" : "vendorId";
+    const [payments, total, amountAgg, methodGroups, partyGroups] = await prisma.$transaction([
       prisma.vendorCustomerPayment.findMany({
         where,
         skip,
@@ -508,13 +532,39 @@ router.get("/", async (req, res) => {
           branch: { select: { id: true, name: true, code: true } }, // NEW
           ledgerEntries: true,
         },
-        orderBy: { transactionDate: sortDirection },
+        orderBy: [{ [sortField]: sortDirection }, { createdAt: "desc" }],
       }),
       prisma.vendorCustomerPayment.count({ where }),
       // Sum across the WHOLE filtered set (not just this page) — lets the
       // frontend show an accurate total without fetching every row.
-      prisma.vendorCustomerPayment.aggregate({ where, _sum: { amount: true } }),
+      prisma.vendorCustomerPayment.aggregate({ where, _sum: { amount: true }, _avg: { amount: true }, _max: { amount: true } }),
+      // cash vs bank split of the filtered set
+      prisma.vendorCustomerPayment.groupBy({ by: ["method"], where, orderBy: { method: "asc" }, _sum: { amount: true }, _count: { _all: true } }),
+      // the biggest 3 parties of the filtered set (walk-ins have no party id and are skipped)
+      prisma.vendorCustomerPayment.groupBy({
+        by: [partyField],
+        where: { AND: [where, { [partyField]: { not: null } }] },
+        orderBy: { _sum: { amount: "desc" } },
+        take: 3,
+        _sum: { amount: true },
+        _count: { _all: true },
+      }),
     ]);
+
+    // names for the top parties
+    const topIds = partyGroups.map((g) => g[partyField]).filter(Boolean);
+    let nameById = {};
+    if (topIds.length) {
+      if (partyField === "vendorId") {
+        const vs = await prisma.vendor.findMany({ where: { id: { in: topIds } }, select: { id: true, vendorName: true } });
+        nameById = Object.fromEntries(vs.map((v) => [v.id, v.vendorName]));
+      } else {
+        const cs = await prisma.customer.findMany({ where: { id: { in: topIds } }, select: { id: true, customerName: true } });
+        nameById = Object.fromEntries(cs.map((c) => [c.id, c.customerName]));
+      }
+    }
+    const byMethod = { CASH: { count: 0, amount: 0 }, BANK_TRANSFER: { count: 0, amount: 0 } };
+    for (const g of methodGroups) byMethod[g.method] = { count: g._count._all, amount: g._sum.amount || 0 };
 
     const data = payments.map((p) => ({
       ...p,
@@ -533,6 +583,15 @@ router.get("/", async (req, res) => {
       summary: {
         count: total,
         totalAmount: amountAgg._sum.amount || 0,
+        average: amountAgg._avg.amount || 0,
+        largest: amountAgg._max.amount || 0,
+        byMethod,
+        topParties: partyGroups.map((g) => ({
+          id: g[partyField],
+          name: nameById[g[partyField]] || "—",
+          amount: g._sum.amount || 0,
+          count: g._count._all,
+        })),
       },
     });
   } catch (err) {
