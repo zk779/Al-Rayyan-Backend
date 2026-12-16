@@ -268,36 +268,33 @@ router.post("/", authenticate, upload.single("attachment"), async (req, res) => 
       });
 
       if (partyType === "CUSTOMER") {
+        const entries = [];
         for (const a of allocations) {
           const sale = salesById.get(a.saleId);
           const invoiceNo = sale.invoice?.invoiceNo ?? "N/A";
           const entryRemarks = `Payment against Invoice ${invoiceNo} (Sale ${a.saleId})${remarks ? ` — ${remarks}` : ""}`;
 
-          await tx.ledgerEntry.create({
-            data: {
-              accountId: partyAccount.id,
+          entries.push({
+            accountId: partyAccount.id,
+            entryType: "PAYMENT",
+            debit: 0,
+            credit: a.amount,
+            saleId: a.saleId,
+            vendorCustomerPaymentId: payment.id,
+            transactionDate: parsedDate,
+            remarks: entryRemarks,
+          });
+
+          if (method === "CASH") {
+            entries.push({
+              accountId: cash.id,
               entryType: "PAYMENT",
               debit: 0,
               credit: a.amount,
               saleId: a.saleId,
               vendorCustomerPaymentId: payment.id,
               transactionDate: parsedDate,
-              remarks: entryRemarks,
-            },
-          });
-
-          if (method === "CASH") {
-            await tx.ledgerEntry.create({
-              data: {
-                accountId: cash.id,
-                entryType: "PAYMENT",
-                debit: 0,
-                credit: a.amount,
-                saleId: a.saleId,
-                vendorCustomerPaymentId: payment.id,
-                transactionDate: parsedDate,
-                remarks: `Cash received against Invoice ${invoiceNo} (Sale ${a.saleId})${remarks ? ` — ${remarks}` : ""}`,
-              },
+              remarks: `Cash received against Invoice ${invoiceNo} (Sale ${a.saleId})${remarks ? ` — ${remarks}` : ""}`,
             });
           }
 
@@ -309,6 +306,7 @@ router.post("/", authenticate, upload.single("attachment"), async (req, res) => 
             data: { paidAmount: newPaidAmount, paymentStatus: newStatus },
           });
         }
+        await tx.ledgerEntry.createMany({ data: entries });
       } else {
         await tx.ledgerEntry.create({
           data: {
@@ -397,6 +395,22 @@ router.post("/", authenticate, upload.single("attachment"), async (req, res) => 
     res.status(500).json({ success: false, error: "Failed to create payment" });
   }
 });
+
+// How a customer payment was split over invoices: [{ saleId, amount }], read from the entries posted on the CUSTOMER's
+// own account (the cash / bank side repeats the same saleId, so counting every entry would double the amounts).
+function withAllocations(p) {
+  const acctId = p.customer?.accountId || p.customer?.account?.id || null;
+  const map = new Map();
+  if (acctId) {
+    for (const e of p.ledgerEntries || []) {
+      if (e.saleId && e.accountId === acctId) map.set(e.saleId, (map.get(e.saleId) || 0) + (e.credit || 0));
+    }
+  }
+  return { ...p, allocations: [...map.entries()].map(([saleId, amount]) => ({ saleId, amount })) };
+}
+
+// interactive transactions: a payment spread over many invoices posts many entries, and the default 5s limit is too short
+const TX_OPTS = { timeout: 30000, maxWait: 10000 };
 
 // ---- GET ALL ----
 router.get("/", async (req, res) => {
@@ -517,7 +531,7 @@ router.get("/", async (req, res) => {
         take,
         include: {
           vendor: { select: { id: true, vendorName: true, category: true } },
-          customer: { select: { id: true, customerName: true } },
+          customer: { select: { id: true, customerName: true, accountId: true, account: { select: { id: true, balance: true } } } },
           sale: {
             select: {
               id: true,
@@ -566,7 +580,7 @@ router.get("/", async (req, res) => {
     const byMethod = { CASH: { count: 0, amount: 0 }, BANK_TRANSFER: { count: 0, amount: 0 } };
     for (const g of methodGroups) byMethod[g.method] = { count: g._count._all, amount: g._sum.amount || 0 };
 
-    const data = payments.map((p) => ({
+    const data = payments.map((p) => withAllocations({
       ...p,
       isWalkIn: !p.customerId && !p.vendorId && !!p.saleId,
     }));
@@ -610,7 +624,7 @@ router.get("/:id", async (req, res) => {
       where: { id },
       include: {
         vendor: { select: { id: true, vendorName: true, category: true } },
-        customer: { select: { id: true, customerName: true } },
+        customer: { select: { id: true, customerName: true, accountId: true, account: { select: { id: true, balance: true } } } },
         sale: {
           select: {
             id: true,
@@ -632,10 +646,10 @@ router.get("/:id", async (req, res) => {
 
     res.status(200).json({
       success: true,
-      data: {
+      data: withAllocations({
         ...payment,
         isWalkIn: !payment.customerId && !payment.vendorId && !!payment.saleId,
-      },
+      }),
     });
   } catch (err) {
     console.error("Error fetching payment:", err);
@@ -907,14 +921,12 @@ router.put("/:id", async (req, res) => {
 
     // ---- Find old bank account/entry (needed only to reverse the BANK leg) ----
     let oldBankAccount = null;
-    let oldBankEntry = null;
     if (existing.method === "BANK_TRANSFER" && existing.bankId) {
       const oldBank = await prisma.bank.findUnique({
         where: { id: existing.bankId },
         include: { account: true },
       });
       oldBankAccount = oldBank?.account ?? null;
-      oldBankEntry = existing.ledgerEntries.find((e) => e.accountId === oldBankAccount?.id);
     }
 
     // ---- Find old cash account/entries (needed only to reverse the CASH leg) ----
@@ -995,7 +1007,9 @@ router.put("/:id", async (req, res) => {
           const newStatus =
             clamped <= 0 ? "DUE" : clamped >= s.sellPrice ? "PAID" : "PARTIAL";
 
-          saleFinalUpdates.push({ saleId, newPaidAmount: clamped, newStatus });
+          // a sale this edit leaves as it is (e.g. only the method / bank / date changed) needs no write
+          if (Math.abs(clamped - (s.paidAmount || 0)) > 0.001 || newStatus !== s.paymentStatus)
+            saleFinalUpdates.push({ saleId, newPaidAmount: clamped, newStatus });
         }
       }
     }
@@ -1019,8 +1033,9 @@ router.put("/:id", async (req, res) => {
       partyLegDebit = newAmount;
       partyBalanceDelta = newAmount - existing.amount;
     } else if (isMultiSaleCustomer) {
+      // only a bigger payment needs the customer to owe that much; changing the method / bank / date never does
       const restoredBalance = partyAccount.balance + existing.amount;
-      if (newAmount > restoredBalance)
+      if (newAmount > existing.amount + 0.001 && newAmount > restoredBalance)
         return res.status(400).json({
           success: false,
           error: `Payment amount (${newAmount}) exceeds customer's outstanding balance (${restoredBalance}).`,
@@ -1032,7 +1047,7 @@ router.put("/:id", async (req, res) => {
       // Single-sale payment WITH a customer attached — same direction as
       // the multi-sale case, just for exactly one sale.
       const restoredBalance = partyAccount.balance + existing.amount;
-      if (newAmount > restoredBalance)
+      if (newAmount > existing.amount + 0.001 && newAmount > restoredBalance)
         return res.status(400).json({
           success: false,
           error: `Payment amount (${newAmount}) exceeds customer's outstanding balance (${restoredBalance}).`,
@@ -1123,7 +1138,10 @@ router.put("/:id", async (req, res) => {
 
       // 1. Reverse old bank balance if old method was BANK_TRANSFER
       if (existing.method === "BANK_TRANSFER" && oldBankAccount) {
-        const oldBankDelta = (oldBankEntry?.debit ?? 0) - (oldBankEntry?.credit ?? 0);
+        // every entry this payment posted on the bank account (not only the first one)
+        const oldBankDelta = existing.ledgerEntries
+          .filter((e) => e.accountId === oldBankAccount.id)
+          .reduce((sum, e) => sum + (e.debit - e.credit), 0);
         await tx.account.update({
           where: { id: oldBankAccount.id },
           data: { balance: { increment: oldBankDelta } },
@@ -1157,42 +1175,40 @@ router.put("/:id", async (req, res) => {
 
       // 4. Party leg(s) + sale status updates
       if (isMultiSaleCustomer && allocations) {
+        const entries = [];
         for (const a of allocations) {
           const s = salesById.get(a.saleId);
           const invoiceNo = s.invoice?.invoiceNo ?? "N/A";
           const entryRemarks = `Payment against Invoice ${invoiceNo} (Sale ${a.saleId})${(remarks ?? existing.remarks) ? ` — ${remarks ?? existing.remarks}` : ""
             }`;
 
-          await tx.ledgerEntry.create({
-            data: {
-              accountId: partyAccount.id,
+          entries.push({
+            accountId: partyAccount.id,
+            entryType: "PAYMENT",
+            debit: 0,
+            credit: a.amount,
+            saleId: a.saleId,
+            vendorCustomerPaymentId: id,
+            transactionDate: parsedDate,
+            remarks: entryRemarks,
+          });
+
+          // ---- Cash leg per allocation (CUSTOMER + CASH only) ----
+          if (newMethod === "CASH") {
+            entries.push({
+              accountId: cash.id,
               entryType: "PAYMENT",
               debit: 0,
               credit: a.amount,
               saleId: a.saleId,
               vendorCustomerPaymentId: id,
               transactionDate: parsedDate,
-              remarks: entryRemarks,
-            },
-          });
-
-          // ---- Cash leg per allocation (CUSTOMER + CASH only) ----
-          if (newMethod === "CASH") {
-            await tx.ledgerEntry.create({
-              data: {
-                accountId: cash.id,
-                entryType: "PAYMENT",
-                debit: 0,
-                credit: a.amount,
-                saleId: a.saleId,
-                vendorCustomerPaymentId: id,
-                transactionDate: parsedDate,
-                remarks: `Cash received against Invoice ${invoiceNo} (Sale ${a.saleId})${(remarks ?? existing.remarks) ? ` — ${remarks ?? existing.remarks}` : ""
-                  }`,
-              },
+              remarks: `Cash received against Invoice ${invoiceNo} (Sale ${a.saleId})${(remarks ?? existing.remarks) ? ` — ${remarks ?? existing.remarks}` : ""
+                }`,
             });
           }
         }
+        await tx.ledgerEntry.createMany({ data: entries });
 
         for (const u of saleFinalUpdates) {
           await tx.sale.update({
@@ -1202,42 +1218,40 @@ router.put("/:id", async (req, res) => {
         }
       } else if (isMultiSaleCustomer && !allocations) {
         // No change to the split — recreate the same per-sale entries
+        const entries = [];
         for (const [saleId, oldAmt] of oldAllocationMap.entries()) {
           const s = salesById.get(saleId);
           const invoiceNo = s?.invoice?.invoiceNo ?? "N/A";
           const entryRemarks = `Payment against Invoice ${invoiceNo} (Sale ${saleId})${(remarks ?? existing.remarks) ? ` — ${remarks ?? existing.remarks}` : ""
             }`;
 
-          await tx.ledgerEntry.create({
-            data: {
-              accountId: partyAccount.id,
+          entries.push({
+            accountId: partyAccount.id,
+            entryType: "PAYMENT",
+            debit: 0,
+            credit: oldAmt,
+            saleId,
+            vendorCustomerPaymentId: id,
+            transactionDate: parsedDate,
+            remarks: entryRemarks,
+          });
+
+          // ---- Cash leg per allocation (unchanged split, CASH only) ----
+          if (newMethod === "CASH") {
+            entries.push({
+              accountId: cash.id,
               entryType: "PAYMENT",
               debit: 0,
               credit: oldAmt,
               saleId,
               vendorCustomerPaymentId: id,
               transactionDate: parsedDate,
-              remarks: entryRemarks,
-            },
-          });
-
-          // ---- Cash leg per allocation (unchanged split, CASH only) ----
-          if (newMethod === "CASH") {
-            await tx.ledgerEntry.create({
-              data: {
-                accountId: cash.id,
-                entryType: "PAYMENT",
-                debit: 0,
-                credit: oldAmt,
-                saleId,
-                vendorCustomerPaymentId: id,
-                transactionDate: parsedDate,
-                remarks: `Cash received against Invoice ${invoiceNo} (Sale ${saleId})${(remarks ?? existing.remarks) ? ` — ${remarks ?? existing.remarks}` : ""
-                  }`,
-              },
+              remarks: `Cash received against Invoice ${invoiceNo} (Sale ${saleId})${(remarks ?? existing.remarks) ? ` — ${remarks ?? existing.remarks}` : ""
+                }`,
             });
           }
         }
+        await tx.ledgerEntry.createMany({ data: entries });
       } else if (isSingleSalePayment) {
         const invoiceNo = sale.invoice?.invoiceNo ?? "N/A";
         const entryRemarks = `Payment against Invoice ${invoiceNo} (Sale ${sale.id})${(remarks ?? existing.remarks) ? ` — ${remarks ?? existing.remarks}` : ""
@@ -1382,7 +1396,7 @@ router.put("/:id", async (req, res) => {
       where: { id: result.id },
       include: {
         vendor: { select: { id: true, vendorName: true, category: true } },
-        customer: { select: { id: true, customerName: true } },
+        customer: { select: { id: true, customerName: true, accountId: true, account: { select: { id: true, balance: true } } } },
         sale: {
           select: {
             id: true,
@@ -1400,10 +1414,10 @@ router.put("/:id", async (req, res) => {
 
     res.status(200).json({
       success: true,
-      data: {
+      data: withAllocations({
         ...fullPayment,
         isWalkIn: !fullPayment.customerId && !fullPayment.vendorId && !!fullPayment.saleId,
-      },
+      }),
     });
   } catch (err) {
     if (err?.code === "BALANCE_MISMATCH") {
@@ -1436,8 +1450,8 @@ router.delete("/:id", async (req, res) => {
         where: { id: existing.vendorId },
         include: { account: true },
       });
-      partyAccount = vendor.account;
-      vendorCategory = vendor.category; // "DEBIT" | "CREDIT"
+      partyAccount = vendor?.account ?? null;
+      vendorCategory = vendor?.category ?? null; // "DEBIT" | "CREDIT"
     } else if (existing.customerId) {
       const customer = await prisma.customer.findUnique({
         where: { id: existing.customerId },
@@ -1511,8 +1525,10 @@ router.delete("/:id", async (req, res) => {
 
       // Reverse bank account balance (debit - credit is the correct reversal here)
       if (bankAccount) {
-        const bankEntry = existing.ledgerEntries.find((e) => e.accountId === bankAccount.id);
-        const bankReverseDelta = (bankEntry?.debit ?? 0) - (bankEntry?.credit ?? 0);
+        // every entry this payment posted on the bank account
+        const bankReverseDelta = existing.ledgerEntries
+          .filter((e) => e.accountId === bankAccount.id)
+          .reduce((sum, e) => sum + (e.debit - e.credit), 0);
         await tx.account.update({
           where: { id: bankAccount.id },
           data: { balance: { increment: bankReverseDelta } },
@@ -1552,7 +1568,7 @@ router.delete("/:id", async (req, res) => {
       await tx.vendorCustomerPayment.delete({ where: { id } });
 
       await guard.verify();
-    });
+    }, TX_OPTS); // a payment spread over many invoices has many entries — the default 5s limit was too short
 
     res.status(200).json({ success: true, message: "Payment deleted successfully" });
   } catch (err) {

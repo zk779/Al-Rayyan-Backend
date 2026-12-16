@@ -37,21 +37,38 @@ export async function accountDrift(db, accountId) {
  *   await guard.verify();   // throws BalanceMismatchError -> the whole transaction rolls back
  *
  * verify() requires that, for every account it touched, the stored balance moved by exactly as much as the ledger
- * did (the drift is unchanged). An account that already had drift before is not blocked by it: only a posting that
- * makes things worse is refused.
+ * did. An account that already had drift before is not blocked by it: only a posting that makes the drift bigger is
+ * refused (one that leaves it or shrinks it — e.g. deleting a payment that was posted wrongly — goes through).
  */
+// drift of several accounts with two queries (the accounts + one grouped sum of their ledger entries)
+async function driftMany(db, ids) {
+  const accounts = await db.account.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, type: true, balance: true } });
+  const groups = await db.ledgerEntry.groupBy({ by: ["accountId"], where: { accountId: { in: ids } }, orderBy: { accountId: "asc" }, _sum: { debit: true, credit: true } });
+  const sums = new Map(groups.map((g) => [g.accountId, g._sum]));
+  const out = new Map();
+  for (const acc of accounts) {
+    const s = sums.get(acc.id) || {};
+    const ledger = ledgerSign(acc.type) * ((s.debit || 0) - (s.credit || 0));
+    const stored = Number(acc.balance || 0);
+    out.set(acc.id, { id: acc.id, name: acc.name, type: acc.type, stored: r2(stored), ledger: r2(ledger), drift: r2(stored - ledger) });
+  }
+  return out;
+}
+
 export async function balanceGuard(tx, accountIds) {
   const ids = [...new Set((accountIds || []).filter(Boolean).map(String))];
-  const before = new Map();
-  for (const id of ids) before.set(id, await accountDrift(tx, id));
+  const before = ids.length ? await driftMany(tx, ids) : new Map();
 
   return {
     async verify() {
       const bad = [];
+      const after = ids.length ? await driftMany(tx, ids) : new Map();
       for (const id of ids) {
         const b = before.get(id);
-        const a = await accountDrift(tx, id);
-        if (Math.abs(a.drift - b.drift) > EPS) {
+        const a = after.get(id);
+        if (!b || !a) continue;
+        // refused only when the drift gets worse; reversing / correcting a posting that was already off is allowed
+        if (Math.abs(a.drift) > Math.abs(b.drift) + EPS) {
           bad.push({
             account: a.name,
             type: a.type,
