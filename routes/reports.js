@@ -679,4 +679,46 @@ router.get("/summary", authenticate, async (req, res) => {
   }
 });
 
+
+// ─────────────────────────────────────────────────────────────
+// Balance due of each branch: what customers still owe on the sales of that branch (sell price - paid, over
+// every sale that is not void / refunded-status — the same rule as the "Outstanding Due" figure above).
+// A sale belongs to the branch of its invoice (falling back to the invoice creator's branch).
+// ─────────────────────────────────────────────────────────────
+router.get("/branch-dues", authenticate, async (req, res) => {
+  try {
+    const [branches, sales] = await Promise.all([
+      prisma.branch.findMany({ select: { id: true, name: true, code: true, isActive: true }, orderBy: { name: "asc" } }),
+      prisma.sale.findMany({
+        where: { status: { notIn: ["REFUNDED", "VOID"] }, paymentStatus: { in: ["DUE", "PARTIAL"] } },
+        select: {
+          sellPrice: true,
+          paidAmount: true,
+          invoice: { select: { branchId: true, user: { select: { branchId: true } } } },
+        },
+      }),
+    ]);
+
+    const byBranch = new Map(branches.map((b) => [b.id, { branchId: b.id, name: b.name, code: b.code, isActive: b.isActive, totalDue: 0, dueCount: 0 }]));
+    const none = { branchId: null, name: "No branch", code: null, isActive: true, totalDue: 0, dueCount: 0 };
+    for (const s of sales) {
+      const due = (Number(s.sellPrice) || 0) - (Number(s.paidAmount) || 0);
+      if (due <= 0) continue;
+      const id = s.invoice?.branchId || s.invoice?.user?.branchId || null;
+      const row = (id && byBranch.get(id)) || none;
+      row.totalDue += due;
+      row.dueCount += 1;
+    }
+    const rows = [...byBranch.values(), ...(none.dueCount ? [none] : [])]
+      .filter((r) => r.isActive || r.dueCount > 0)
+      .map((r) => ({ ...r, totalDue: round2(r.totalDue) }));
+    const total = round2(rows.reduce((a, r) => a + r.totalDue, 0));
+
+    return res.json({ success: true, data: rows, meta: { total, totalCount: rows.reduce((a, r) => a + r.dueCount, 0) } });
+  } catch (err) {
+    console.error("GET /api/reports/branch-dues error:", err);
+    return res.status(500).json({ success: false, error: "Failed to calculate the balance due of each branch" });
+  }
+});
+
 export default router;

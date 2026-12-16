@@ -4,6 +4,7 @@ import jwt from "jsonwebtoken";
 import { upload } from "../middleware/cloudinary.js";
 import { generateNextPvNo } from "../utils/paymentCounter.js";
 import { balanceGuard } from "../utils/balanceGuard.js";
+import { resolvePaymentBranch } from "../utils/branchAccess.js";
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -40,9 +41,17 @@ router.post("/", authenticate, upload.single("attachment"), async (req, res) => 
       remarks,
       transactionDate,
       saleAllocations,
+      branchId: requestedBranchId, // only for a role with PAYMENT_ALL_BRANCHES (the Sub Agent): which branch this payment is for
     } = req.body;
 
     const attachmentUrl = req.file ? req.file.path : null;
+
+    let payBranch;
+    try {
+      payBranch = await resolvePaymentBranch(prisma, req.user, requestedBranchId);
+    } catch (e) {
+      return res.status(e.status || 400).json({ success: false, error: e.message });
+    }
 
     if (!partyType || !method || !transactionDate)
       return res.status(400).json({ success: false, error: "partyType, method and transactionDate are required" });
@@ -245,7 +254,7 @@ router.post("/", authenticate, upload.single("attachment"), async (req, res) => 
       const guard = await balanceGuard(tx, [partyAccount.id, bank?.account?.id, cash?.id]);
 
       // NEW — sequential PV number, scoped to the user's branch + year
-      const pvNo = await generateNextPvNo(tx, req.user.branchCode, parsedDate);
+      const pvNo = await generateNextPvNo(tx, payBranch.branchCode, parsedDate);
 
       const payment = await tx.vendorCustomerPayment.create({
         data: {
@@ -263,7 +272,7 @@ router.post("/", authenticate, upload.single("attachment"), async (req, res) => 
           pvNo,                          // NEW
           bankSlipNo: bankSlipNo ?? null, // NEW
           createdById: req.user.id,       // NEW
-          branchId: req.user.branchId,    // NEW
+          branchId: payBranch.branchId,    // NEW
         },
       });
 
@@ -658,7 +667,7 @@ router.get("/:id", async (req, res) => {
 });
 
 
-router.put("/:id", async (req, res) => {
+router.put("/:id", authenticate, async (req, res) => {
   try {
     const { id } = req.params;
     let {
@@ -670,7 +679,21 @@ router.put("/:id", async (req, res) => {
       bankId,
       bankSlipNo,
       saleAllocations, // Only applies to MULTI-SALE customer payments (JSON
+      branchId: requestedBranchId, // move the payment to another branch (PAYMENT_ALL_BRANCHES / admin only)
     } = req.body;
+
+    // the branch can only change when one is sent AND it differs from the payment's current one
+    let newBranchId = null;
+    if (requestedBranchId) {
+      const current = await prisma.vendorCustomerPayment.findUnique({ where: { id }, select: { branchId: true } });
+      if (current && String(current.branchId || "") !== String(requestedBranchId)) {
+        try {
+          newBranchId = (await resolvePaymentBranch(prisma, req.user, requestedBranchId)).branchId;
+        } catch (e) {
+          return res.status(e.status || 400).json({ success: false, error: e.message });
+        }
+      }
+    }
 
     // ---- Load existing payment ----
     const existing = await prisma.vendorCustomerPayment.findUnique({
@@ -1170,6 +1193,8 @@ router.put("/:id", async (req, res) => {
           bankSlipNo: bankSlipNo ?? existing.bankSlipNo,
           transactionDate: parsedDate,
           ...(isMultiSaleCustomer ? { saleId: multiSaleFinalSaleId } : {}),
+          // (the PV number keeps the branch code it was issued with)
+          ...(newBranchId ? { branchId: newBranchId } : {}),
         },
       });
 

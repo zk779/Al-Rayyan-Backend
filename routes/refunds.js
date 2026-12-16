@@ -1,7 +1,8 @@
 import express from "express";
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, Prisma } from "@prisma/client";
 import jwt from "jsonwebtoken";
 import { localDayRangeToUtc } from "../utils/dateRange.js";
+import { loadRefundSyncState, mirrorFieldsFor, creditCustomerOf } from "../utils/refundSync.js";
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -146,6 +147,188 @@ function resolveDateFilter(startDate, endDate, timeZone) {
     return Object.keys(filter).length ? filter : null;
 }
 
+/* ====================================================
+   SYNC WITH THE ORIGINAL SALE
+   ----------------------------------------------------
+   An admin can still change a sale after it was refunded (PUT /api/sales/:invoiceId). The refund, its vendor /
+   customer-payout ledger entries and the negative mirror sale then differ from the original until the refund is
+   synced. Whether it differs is computed (utils/refundSync.js), nothing is stored. Until it is synced the refund
+   can't be edited, paid out or deleted — those would work from stale figures.
+==================================================== */
+async function assertRefundInSync(tx, refundId) {
+    const changes = (await loadRefundSyncState(tx, [refundId])).get(refundId) || [];
+    if (changes.length) {
+        const first = changes.slice(0, 3).map((c) => c.label).join(", ");
+        throw new Error(`The original sale was changed after this refund (${first}${changes.length > 3 ? ", …" : ""}). Press "Sync now" on the refund first.`);
+    }
+}
+
+const vendorBalanceEffect = (vendor, amount) => (vendor.category === "DEBIT" ? -amount : amount);
+
+async function syncRefundWithOriginal(tx, refundId, { refundType, bankId } = {}) {
+    const refund = await tx.refund.findUnique({
+        where: { id: refundId },
+        include: {
+            sale: {
+                include: {
+                    vendor: { include: { account: true } },
+                    customer: { include: { account: true } },
+                    invoice: true,
+                    payments: { include: { customer: { include: { account: true } } } },
+                },
+            },
+        },
+    });
+    if (!refund) throw new Error("Refund not found");
+    const original = refund.sale;
+    const mirror = await tx.sale.findFirst({ where: { refundRecordId: refundId } });
+    if (!mirror) throw new Error("This refund has no negative sale to sync");
+
+    const changes = (await loadRefundSyncState(tx, [refundId])).get(refundId) || [];
+    if (!changes.length) return { refund, changes: [], synced: false };
+
+    const fee = Number(refund.refundFee || 0);
+    const charges = Number(refund.cancellationCharges || 0);
+    const net = Number(original.netPrice);
+    const newVendorRefund = net - fee;
+    const newCustomerRefund = net - fee;
+    const newNetToCustomer = newCustomerRefund - charges;
+    if (newVendorRefund < 0 || newNetToCustomer < 0) {
+        throw new Error(`The sale's net price (${net}) is now lower than the refund fee / charges — lower them in Edit Refund first`);
+    }
+    const oldVendorRefund = Number(refund.vendorRefundAmount);
+    const oldNetToCustomer = Number(refund.netRefundToCustomer);
+    const customerDelta = newNetToCustomer - oldNetToCustomer;
+
+    const entries = await tx.ledgerEntry.findMany({
+        where: { saleId: original.id, entryType: "REFUND" },
+        include: { account: { select: { id: true, type: true, referenceId: true } } },
+    });
+    const vendorEntry = entries.find((e) => e.account?.type === "VENDOR") || null;
+    const payoutEntry = entries.find((e) => e.account?.type !== "VENDOR") || null;
+    const docRef = `Doc: ${original.documentNo || original.id} | Inv: ${original.invoice?.invoiceNo || "-"}`;
+
+    /* ---- 1. vendor side: follows the sale's vendor and net price ---- */
+    const newVendor = original.vendor;
+    if (!newVendor?.account) throw new Error("The sale's vendor has no account");
+    const vendorRemarks = `Vendor refund (Net Base) - Fee: ${fee} | ${docRef}`;
+
+    if (vendorEntry && vendorEntry.accountId === newVendor.account.id) {
+        const delta = vendorBalanceEffect(newVendor, newVendorRefund) - vendorBalanceEffect(newVendor, oldVendorRefund);
+        await tx.ledgerEntry.update({ where: { id: vendorEntry.id }, data: { debit: newVendorRefund, credit: 0, remarks: vendorRemarks } });
+        if (delta !== 0) await tx.account.update({ where: { id: newVendor.account.id }, data: { balance: { increment: delta } } });
+    } else {
+        if (vendorEntry) {
+            // vendor changed: take the refund back from the OLD vendor completely, then book it on the new one
+            const oldVendor = vendorEntry.account.referenceId
+                ? await tx.vendor.findUnique({ where: { id: vendorEntry.account.referenceId } })
+                : null;
+            const oldEffect = vendorBalanceEffect(oldVendor || { category: "CREDIT" }, oldVendorRefund);
+            await tx.ledgerEntry.delete({ where: { id: vendorEntry.id } });
+            await tx.account.update({ where: { id: vendorEntry.accountId }, data: { balance: { increment: -oldEffect } } });
+        }
+        await tx.ledgerEntry.create({
+            data: {
+                accountId: newVendor.account.id,
+                entryType: "REFUND",
+                debit: newVendorRefund,
+                credit: 0,
+                transactionDate: vendorEntry?.transactionDate || refund.refundDate,
+                saleId: original.id,
+                invoiceId: original.invoiceId,
+                refundId: refund.id,
+                remarks: vendorRemarks,
+            },
+        });
+        await tx.account.update({ where: { id: newVendor.account.id }, data: { balance: { increment: vendorBalanceEffect(newVendor, newVendorRefund) } } });
+    }
+
+    /* ---- 2. customer payout side (not yet posted for a Pay Later / DUE refund) ---- */
+    const refundCustomer = creditCustomerOf(original);
+    let payoutData = {};
+    if (refund.status !== "DUE") {
+        if (!payoutEntry) throw new Error("Couldn't find this refund's payout ledger entry — delete and recreate the refund instead");
+        const curType = payoutEntry.account.type === "CUSTOMER" ? "CUSTOMER_LEDGER" : payoutEntry.account.type === "BANK" ? "BANK_TRANSFER" : "CASH";
+        const reqType = refundType || curType;
+        const reqBankId = reqType === "BANK_TRANSFER" ? (bankId || (curType === "BANK_TRANSFER" ? payoutEntry.account.referenceId : refund.bankId)) : undefined;
+
+        let target;
+        try {
+            target = await resolveRefundPayoutTarget(tx, { originalSale: original, refundCustomer, refundType: reqType, bankId: reqBankId });
+        } catch (e) {
+            e.needsPayoutChoice = true;
+            throw e;
+        }
+        const payoutRemarks = buildPayoutRemarks(target, original, refundCustomer, { fee, charges, refundReason: refund.refundReason });
+        const sameAccount = target.accountId === payoutEntry.accountId && target.type === curType;
+
+        if (sameAccount) {
+            await tx.ledgerEntry.update({
+                where: { id: payoutEntry.id },
+                data: target.type === "CUSTOMER_LEDGER"
+                    ? { credit: newNetToCustomer, debit: 0, remarks: payoutRemarks }
+                    : { debit: newNetToCustomer, credit: 0, remarks: payoutRemarks },
+            });
+            if (customerDelta !== 0) {
+                await tx.account.update({ where: { id: payoutEntry.accountId }, data: { balance: { increment: -customerDelta } } });
+            }
+        } else {
+            // paid out through a different account now (e.g. the credit customer changed): fully undo the old, fully apply the new
+            await tx.ledgerEntry.delete({ where: { id: payoutEntry.id } });
+            await tx.account.update({ where: { id: payoutEntry.accountId }, data: { balance: { increment: oldNetToCustomer } } });
+            await tx.ledgerEntry.create({
+                data: {
+                    accountId: target.accountId,
+                    entryType: "REFUND",
+                    debit: target.type === "CUSTOMER_LEDGER" ? 0 : newNetToCustomer,
+                    credit: target.type === "CUSTOMER_LEDGER" ? newNetToCustomer : 0,
+                    transactionDate: payoutEntry.transactionDate,
+                    saleId: original.id,
+                    invoiceId: original.invoiceId,
+                    refundId: refund.id,
+                    remarks: payoutRemarks,
+                },
+            });
+            await tx.account.update({ where: { id: target.accountId }, data: { balance: { increment: -newNetToCustomer } } });
+        }
+        payoutData = { refundType: target.type, payoutAccountId: target.accountId, bankId: target.bankId };
+    }
+
+    /* ---- 3. the negative sale becomes the mirror of the changed original again ---- */
+    const mirrorData = mirrorFieldsFor(original, refund.refundReason);
+    mirrorData.destinations = mirrorData.destinations ?? Prisma.DbNull;
+    await tx.sale.update({
+        where: { id: mirror.id },
+        data: {
+            ...mirrorData,
+            paymentStatus: "PAID",
+            status: "REFUNDED",
+            // like a new refund: the negative sale carries minus what the original sale was paid
+            paidAmount: -(Number(original.paidAmount || 0)),
+        },
+    });
+
+    /* ---- 4. the refund record, then the invoice totals (they include the negative sale) ---- */
+    const updated = await tx.refund.update({
+        where: { id: refund.id },
+        data: {
+            originalSaleAmount: Number(original.sellPrice),
+            vendorRefundAmount: newVendorRefund,
+            customerRefundAmount: newCustomerRefund,
+            netRefundToCustomer: newNetToCustomer,
+            netCostToUs: charges,
+            ...payoutData,
+        },
+    });
+    const totals = await tx.sale.aggregate({ where: { invoiceId: original.invoiceId }, _sum: { netPrice: true, sellPrice: true, profit: true } });
+    await tx.salesInvoice.update({
+        where: { id: original.invoiceId },
+        data: { totalNet: totals._sum.netPrice || 0, totalSell: totals._sum.sellPrice || 0, totalProfit: totals._sum.profit || 0 },
+    });
+
+    return { refund: updated, changes, synced: true };
+}
+
 /* ======================= LIST REFUNDS ======================= */
 router.get("/", authenticate, async (req, res) => {
     const {
@@ -236,9 +419,16 @@ router.get("/", authenticate, async (req, res) => {
             }
         });
 
+        // flag the refunds whose original sale was changed afterwards (they need "Sync now")
+        const syncState = await loadRefundSyncState(prisma, refunds.map((r) => r.id));
+        const data = refunds.map((r) => {
+            const changes = syncState.get(r.id) || [];
+            return { ...r, syncNeeded: changes.length > 0, syncChanges: changes };
+        });
+
         return res.json({
             success: true,
-            data: refunds
+            data
         });
     } catch (err) {
         console.error(err);
@@ -280,7 +470,8 @@ router.get("/:refundId", authenticate, async (req, res) => {
             });
         }
 
-        return res.json({ success: true, data: refund });
+        const changes = (await loadRefundSyncState(prisma, [refund.id])).get(refund.id) || [];
+        return res.json({ success: true, data: { ...refund, syncNeeded: changes.length > 0, syncChanges: changes } });
 
     } catch (err) {
         console.error(err);
@@ -568,6 +759,22 @@ async function runWithRetry(fn, retries = 3) {
 	}
 }
 
+/* ======================= SYNC WITH THE ORIGINAL SALE =======================
+   Brings the refund, its ledger entries, balances, the negative sale and the invoice totals back in line with the
+   original sale after that sale was edited. Body (optional): { refundType, bankId } to choose a different payout
+   when the old one can't follow the change (e.g. the credit customer was removed). */
+router.post("/:refundId/sync", authenticate, async (req, res) => {
+    try {
+        const result = await runWithRetry(() =>
+            prisma.$transaction((tx) => syncRefundWithOriginal(tx, req.params.refundId, req.body || {}), { timeout: 30000, maxWait: 10000 })
+        );
+        return res.json({ success: true, data: result });
+    } catch (err) {
+        console.error(err);
+        return res.status(400).json({ success: false, error: err.message, needsPayoutChoice: !!err.needsPayoutChoice });
+    }
+});
+
 /* ======================= CUSTOMER PAYOUT OF A PAY LATER (DUE) REFUND =======================
    Pays the customer side of a refund that was created as Pay Later: posts the customer-side payout ledger entry
    (dated with the transfer date given here), moves that account's balance, and turns the refund DUE -> COMPLETED.
@@ -596,6 +803,7 @@ router.post("/:refundId/payout", authenticate, async (req, res) => {
                 });
                 if (!refund) throw new Error("Refund not found");
                 if (refund.status !== "DUE") throw new Error("Only a DUE refund can be paid out — this one has already been paid");
+                await assertRefundInSync(tx, refundId);
 
                 const originalSale = refund.sale;
                 const pt = String(originalSale.paymentType).toUpperCase();
@@ -682,6 +890,7 @@ router.put("/:refundId", authenticate, async (req, res) => {
                 });
 
                 if (!existingRefund) throw new Error("Refund not found");
+                await assertRefundInSync(tx, refundId);
 
                 const originalSale = existingRefund.sale;
                 const originalNet  = Number(originalSale.netPrice);
@@ -961,6 +1170,7 @@ router.delete("/:refundId", authenticate, async (req, res) => {
                 });
 
                 if (!refund) throw new Error("Refund record not found");
+                await assertRefundInSync(tx, refundId);
 
                 const originalSale = refund.sale;
                 const vendor       = originalSale.vendor;

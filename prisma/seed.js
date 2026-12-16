@@ -94,6 +94,7 @@ const PERMISSIONS = [
   { name: "PAYMENT_READ", description: "Can view payments" },
   { name: "PAYMENT_EDIT", description: "Can edit payments" },
   { name: "PAYMENT_DELETE", description: "Can delete payments" },
+  { name: "PAYMENT_ALL_BRANCHES", description: "Can receive payments for any branch (Sub Agent) and change a payment's branch" },
 
   // --- Refunds ---
   { name: "REFUND_CREATE", description: "Can create refunds" },

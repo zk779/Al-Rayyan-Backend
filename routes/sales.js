@@ -1,4 +1,5 @@
 import express from "express";
+import { loadRefundSyncState } from "../utils/refundSync.js";
 import { PrismaClient } from "@prisma/client";
 import jwt from "jsonwebtoken";
 import { generateNextSalesInvoiceNo } from "../utils/invoiceNo.js";
@@ -358,6 +359,10 @@ router.get("/", authenticate, async (req, res) => {
 			})
 		]);
 
+		// refunds whose original sale was changed afterwards (shown as "sync needed" on both rows)
+		const refundIdsOnPage = [...new Set(sales.map((s) => (s.refunds && s.refunds[0]?.id) || s.refundRecord?.id).filter(Boolean))];
+		const syncState = await loadRefundSyncState(prisma, refundIdsOnPage);
+
 		const data = sales.map(s => {
 			const sellPrice = Number(s.sellPrice || 0);
 			const paidAmount = Number(s.paidAmount || 0);
@@ -458,6 +463,12 @@ router.get("/", authenticate, async (req, res) => {
 				// Works for both the original sale (via refunds[]) and the
 				// negative mirror sale (via refundRecord) — whichever applies.
 				refund: refundDetails
+					? {
+						...refundDetails,
+						syncNeeded: (syncState.get(refundDetails.id) || []).length > 0,
+						syncChanges: syncState.get(refundDetails.id) || [],
+					}
+					: refundDetails
 			};
 		});
 
@@ -1243,7 +1254,8 @@ router.get("/:invoiceId", authenticate, async (req, res) => {
 		const activeSales = includeRefunded
 			? invoice.sales
 			: invoice.sales.filter(
-				(sale) => !sale.refundRecordId && (!sale.refunds || sale.refunds.length === 0)
+				// an admin can edit a refunded original too (its negative sale stays hidden)
+				(sale) => !sale.refundRecordId && (isAdminUser(req) || !sale.refunds || sale.refunds.length === 0)
 			);
 		const enrichedSales = activeSales.map((sale) => {
 			const { refunds, refundRecord, ...saleWithoutRefunds } = sale;
@@ -1334,7 +1346,13 @@ router.get("/:invoiceId", authenticate, async (req, res) => {
 				paymentSummary = { type: pt, label: pt, amount: sale.paidAmount };
 			}
 
-			return { ...saleWithoutRefunds, paymentSummary, refund };
+			return {
+				...saleWithoutRefunds,
+				paymentSummary,
+				refund,
+				// true for an original sale that has a refund (shown only to an admin in the edit form)
+				isRefundedOriginal: !!(refunds && refunds.length > 0),
+			};
 		});
 
 		res.json({
@@ -2024,8 +2042,12 @@ router.put("/:invoiceId", authenticate, async (req, res) => {
 		}
 		if (existingInvoice.sales.some((s) => s.status === "VOID"))
 			throw new Error("Void sales are edited from the Void tab");
+		// A sale that was already refunded can still be corrected, but only by an admin (the refund is then
+		// brought in line with "Sync now" on the refund). The negative refund sale itself is never edited here.
+		const adminEdit = isAdminUser(req);
+		const hasRefund = (s) => !!(s.refunds && s.refunds.length > 0);
 		const editableSales = existingInvoice.sales.filter(
-			(s) => !s.refundRecordId && (!s.refunds || s.refunds.length === 0)
+			(s) => !s.refundRecordId && (adminEdit || !hasRefund(s))
 		);
 
 		const saleMap = new Map(editableSales.map(s => [s.id, s]));
@@ -2034,7 +2056,7 @@ router.put("/:invoiceId", authenticate, async (req, res) => {
 			if (!s.id) throw new Error("Each sale must include 'id'");
 			if (!saleMap.has(s.id)) {
 				throw new Error(
-					`Sale not found or not editable (it may already be refunded): ${s.id}`
+					`Sale not found or not editable (a refunded sale can only be edited by an admin): ${s.id}`
 				);
 			}
 			resolveStay(s, saleMap.get(s.id)); // validates saleType + hotel dates
@@ -2056,7 +2078,8 @@ router.put("/:invoiceId", authenticate, async (req, res) => {
 		if (voidedDocs.length) throw new Error(voidedMessage(voidedDocs[0]));
 
 		const payloadSaleIds = new Set(sales.map(s => s.id));
-		const deletedSales = editableSales.filter(s => !payloadSaleIds.has(s.id));
+		// a refunded sale is never removed by leaving it out of an edit
+		const deletedSales = editableSales.filter(s => !payloadSaleIds.has(s.id) && !hasRefund(s));
 
 		/* ======================================================
 		   3️⃣  PRE-LOAD ALL VENDORS / CUSTOMERS / BANKS / CASH
@@ -2720,9 +2743,10 @@ router.put("/:invoiceId", authenticate, async (req, res) => {
 					}
 				} else if (dateChanged) {
 					await tx.ledgerEntry.updateMany({
-						where: { saleId: current.id },
-						data: { transactionDate: businessDate },
-					});
+							// (a refund keeps its own date: its ledger entries are not moved with the invoice)
+							where: { saleId: current.id, entryType: { not: "REFUND" } },
+							data: { transactionDate: businessDate },
+						});
 					await tx.salePayment.updateMany({
 						where: { saleId: current.id },
 						data: { paymentDate: businessDate },

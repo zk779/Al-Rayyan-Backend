@@ -4,6 +4,7 @@ import jwt from "jsonwebtoken";
 import { upload } from "../middleware/cloudinary.js";
 import { generateNextPvNo } from "../utils/paymentCounter.js";
 import { balanceGuard } from "../utils/balanceGuard.js";
+import { resolvePaymentBranch } from "../utils/branchAccess.js";
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -31,9 +32,17 @@ async function authenticate(req, res, next) {
 router.post("/:saleId", authenticate, upload.single("attachment"), async (req, res) => {
     try {
         const { saleId } = req.params;
-        let { method, bankId, bankSlipNo, amount, remarks, transactionDate } = req.body; // NEW: bankSlipNo
+        let { method, bankId, bankSlipNo, amount, remarks, transactionDate, branchId: requestedBranchId } = req.body; // NEW: bankSlipNo
 
         const attachmentUrl = req.file ? req.file.path : null;
+
+        // only a role with PAYMENT_ALL_BRANCHES (the Sub Agent) / admin can record it for another branch
+        let payBranch;
+        try {
+            payBranch = await resolvePaymentBranch(prisma, req.user, requestedBranchId);
+        } catch (e) {
+            return res.status(e.status || 400).json({ success: false, error: e.message });
+        }
 
         // ---- Basic required-field checks ----
         if (!method || !transactionDate)
@@ -148,7 +157,7 @@ router.post("/:saleId", authenticate, upload.single("attachment"), async (req, r
             const guard = await balanceGuard(tx, [hasCustomer ? sale.customer.account.id : null, cash?.id, bank?.account?.id]);
 
             // NEW — sequential PV number, scoped to the user's branch + year
-            const pvNo = await generateNextPvNo(tx, req.user.branchCode, parsedDate);
+            const pvNo = await generateNextPvNo(tx, payBranch.branchCode, parsedDate);
 
             const payment = await tx.vendorCustomerPayment.create({
                 data: {
@@ -165,7 +174,7 @@ router.post("/:saleId", authenticate, upload.single("attachment"), async (req, r
                     pvNo,                          // NEW
                     bankSlipNo: bankSlipNo ?? null, // NEW
                     createdById: req.user.id,       // NEW
-                    branchId: req.user.branchId,    // NEW
+                    branchId: payBranch.branchId,    // NEW
                 },
             });
 

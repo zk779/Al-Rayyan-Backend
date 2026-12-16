@@ -306,17 +306,22 @@ const balanceDelta = (type, e) => {
 // stored balance (Account.balance) disagrees with that total, the account is
 // returned in `drift` with both figures so the UI can flag the discrepancy
 // instead of silently shifting every row.
-async function attachRunningBalances(entries) {
-  if (!entries.length) return { entries, drift: [] };
-
+//
+// Also returns `periods`: for every account in view, its balance brought forward (everything dated BEFORE
+// `fromStart`) and its closing balance (everything up to `toEnd`). Both count all entry types, so an entry-type
+// filter does not change them. `extraAccounts` are accounts to include even when none of their entries fall in the
+// chosen range (a selected vendor/customer/bank with no activity in the period still has a balance brought forward).
+async function attachRunningBalances(entries, { fromStart = null, toEnd = null, extraAccounts = [] } = {}) {
   const accounts = new Map();
   for (const e of entries) {
     if (e.account && !accounts.has(e.accountId)) accounts.set(e.accountId, e.account);
   }
+  for (const a of extraAccounts) if (!accounts.has(a.id)) accounts.set(a.id, a);
+  if (!accounts.size) return { entries, drift: [], periods: [] };
 
   const history = await prisma.ledgerEntry.findMany({
     where: { accountId: { in: [...accounts.keys()] } },
-    select: { id: true, accountId: true, debit: true, credit: true, entryType: true },
+    select: { id: true, accountId: true, debit: true, credit: true, entryType: true, transactionDate: true },
     // Same chronological order the list uses (reversed), so ties line up
     orderBy: [{ transactionDate: "asc" }, { createdAt: "asc" }, { id: "asc" }],
   });
@@ -329,13 +334,30 @@ async function attachRunningBalances(entries) {
 
   const balanceAfter = new Map();
   const drift = [];
-  for (const [accountId, list] of byAccount) {
-    const acc = accounts.get(accountId);
+  const periods = [];
+  for (const [accountId, acc] of accounts) {
+    const list = byAccount.get(accountId) || [];
     let running = 0;
+    let opening = 0;
+    let closing = 0;
     for (const entry of list) {
+      const t = new Date(entry.transactionDate).getTime();
       running = roundMoney(running + balanceDelta(acc.type, entry));
       balanceAfter.set(entry.id, running);
+      if (fromStart && t < fromStart.getTime()) opening = running;
+      if (!toEnd || t <= toEnd.getTime()) closing = running;
     }
+    if (fromStart) {
+      periods.push({
+        accountId,
+        name: acc.name,
+        type: acc.type,
+        referenceId: acc.referenceId ?? null,
+        openingBalance: opening,
+        closingBalance: closing,
+      });
+    }
+    if (!list.length) continue;
     const stored = roundMoney(Number(acc.balance) || 0);
     if (Math.abs(stored - running) > 0.01) {
       drift.push({
@@ -352,6 +374,7 @@ async function attachRunningBalances(entries) {
   return {
     entries: entries.map((e) => ({ ...e, balanceAfter: balanceAfter.get(e.id) ?? null })),
     drift,
+    periods,
   };
 }
 
@@ -413,17 +436,25 @@ router.get("/", authenticate, async (req, res) => {
     // A bank's ledger account has referenceId = the bank's id (like vendors/customers)
     if (bankId)     referenceId = bankId;
     let transactionDateFilter;
+    let fromStart = null; // start of the first chosen day — the balance brought forward is everything before it
+    let toEnd = null;
     if (from || to) {
       transactionDateFilter = {};
 
       if (from) {
         const fromRange = localDayRangeToUtc(from, timezone);
-        if (fromRange) transactionDateFilter.gte = fromRange.start;
+        if (fromRange) {
+          transactionDateFilter.gte = fromRange.start;
+          fromStart = fromRange.start;
+        }
       }
 
       if (to) {
         const toRange = localDayRangeToUtc(to, timezone);
-        if (toRange) transactionDateFilter.lte = toRange.end;
+        if (toRange) {
+          transactionDateFilter.lte = toRange.end;
+          toEnd = toRange.end;
+        }
       }
     }
     const where = {
@@ -461,7 +492,15 @@ router.get("/", authenticate, async (req, res) => {
     ]);
 
     /* ---------- Running balance (remaining balance after each entry) ---------- */
-    const { entries: entriesWithBalance, drift } = await attachRunningBalances(rawEntries);
+    // a single selected account is shown even when it has no entry in the range (its balance brought forward still counts)
+    let extraAccounts = [];
+    if (fromStart && referenceId) {
+      extraAccounts = await prisma.account.findMany({
+        where: { referenceId, ...(accountTypeFilter && { type: { in: accountTypeFilter } }) },
+        select: { id: true, name: true, type: true, referenceId: true, balance: true },
+      });
+    }
+    const { entries: entriesWithBalance, drift, periods } = await attachRunningBalances(rawEntries, { fromStart, toEnd, extraAccounts });
 
     /* ---------- Attach related details (one extra round-trip, batched) ---------- */
     const shouldIncludeDetails = includeDetails !== "false";
@@ -476,6 +515,8 @@ router.get("/", authenticate, async (req, res) => {
       meta: {
         total: entries.length,
         balanceDrift: drift, // accounts whose stored balance != sum of their entries
+        // set when a "from" date is given: per account, the balance before that date and the closing balance
+        period: fromStart ? { from, to: to || null, accounts: periods } : null,
       },
       ...(summary && { summary }), // omitted entirely when includeSummary=false
     });
